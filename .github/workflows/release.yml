@@ -28,10 +28,16 @@ jobs:
           set -e
           echo "exit=$code (124 = stayed running, no crash)"
           test "$code" = "124"
-      - name: Face model forward pass (system OpenCV, noble = 4.6)
+      - name: Face detector forward pass (system OpenCV, noble = 4.6)
         run: |
           sh packaging/fetch-models.sh
-          /usr/bin/python3 -c "import cv2; print('system cv2', cv2.__version__); from luma.face import FaceEngine; print('self_test', FaceEngine().self_test())"
+          /usr/bin/python3 -c "import cv2, numpy as np; print('system cv2', cv2.__version__); d=cv2.FaceDetectorYN.create('models/face_detection_yunet_2023mar.onnx','',(320,320),0.6,0.3,5000); print(d.detect(np.zeros((320,320,3),dtype=np.uint8)))"
+      - name: Face recognizer forward pass (system OpenCV, noble = 4.6)
+        run: |
+          /usr/bin/python3 -c "import cv2, numpy as np; print('system cv2', cv2.__version__); r=cv2.FaceRecognizerSF.create('models/face_recognition_sface_2021dec.onnx',''); f=r.feature(np.zeros((112,112,3),dtype=np.uint8)); print(f.shape)"
+      - name: Face engine self-test (system OpenCV, noble = 4.6)
+        run: |
+          /usr/bin/python3 -c "from luma.face import FaceEngine; print('self_test', FaceEngine().self_test())"
       - name: Build deb
         run: sh packaging/build-deb.sh "${{ inputs.version }}"
       - name: Build AppImage
