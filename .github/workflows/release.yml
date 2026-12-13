@@ -5,7 +5,7 @@ on:
       version:
         description: Version (without v)
         required: true
-        default: "1.0.1"
+        default: "1.0.2"
 permissions:
   contents: write
 jobs:
@@ -28,6 +28,10 @@ jobs:
           set -e
           echo "exit=$code (124 = stayed running, no crash)"
           test "$code" = "124"
+      - name: Face model forward pass (system OpenCV, noble = 4.6)
+        run: |
+          sh packaging/fetch-models.sh
+          /usr/bin/python3 -c "import cv2; print('system cv2', cv2.__version__); from luma.face import FaceEngine; print('self_test', FaceEngine().self_test())"
       - name: Build deb
         run: sh packaging/build-deb.sh "${{ inputs.version }}"
       - name: Build AppImage

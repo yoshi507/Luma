@@ -14,7 +14,9 @@ Safety design (Oliver was burned by Howdy spamming login):
     This raises the bar against a held-up photo but is NOT strong
     anti-spoofing — keep a strong password (see README).
 
-Recognition: OpenCV YuNet detector + SFace recognizer (int8 ONNX,
+Recognition: OpenCV YuNet detector + SFace recognizer (fp32 ONNX —
+the int8 SFace model uses QLinearConv/com.microsoft ops that distro
+OpenCV 4.6 DNN cannot run: getLayerData id=-1, seen on Mint/noble),
 Apache-2.0 via OpenCV Zoo), cosine similarity, threshold 0.363
 (the SFace authors' recommended operating point; we use 0.40 to be
 a bit stricter for unlock).
@@ -39,7 +41,7 @@ DETECT_THRESHOLD = 0.6     # YuNet score; 0.9 was far too strict for old
 
 MODEL_FILES = {
     "detector": "face_detection_yunet_2023mar.onnx",
-    "recognizer": "face_recognition_sface_2021dec_int8.onnx",
+    "recognizer": "face_recognition_sface_2021dec.onnx",
 }
 
 
@@ -184,6 +186,32 @@ class FaceEngine:
         self.recognizer = cv2.FaceRecognizerSF.create(
             str(d / MODEL_FILES["recognizer"]), "")
 
+    def self_test(self) -> str:
+        """Real forward pass of BOTH models on blank frames.
+
+        Model files merely existing/loading is not enough: the int8
+        SFace model loaded fine on OpenCV 4.6 and only exploded at
+        feature() time (getLayerData id=-1). Raises RuntimeError with
+        a clear message if inference is broken on this OpenCV build.
+        """
+        import numpy as np
+
+        try:
+            self.detector.setInputSize((320, 320))
+            self.detector.detect(np.zeros((320, 320, 3), dtype=np.uint8))
+            feature = self.recognizer.feature(
+                np.zeros((112, 112, 3), dtype=np.uint8))
+            flat = [float(x) for x in feature.flatten()]
+            if len(flat) != 128 or not all(math.isfinite(x) for x in flat):
+                raise RuntimeError(f"unexpected embedding shape {len(flat)}")
+        except Exception as exc:
+            raise RuntimeError(
+                f"face models cannot run on this system's OpenCV "
+                f"{getattr(self.cv2, '__version__', '?')} ({exc}). "
+                f"Face unlock is unavailable; password/PIN still works."
+            ) from exc
+        return f"ok (OpenCV {getattr(self.cv2, '__version__', '?')})"
+
     def embed(self, frame) -> tuple[list[float] | None, list | None]:
         """Return (embedding, face_row) for the largest face, else (None, None).
 
@@ -213,6 +241,17 @@ class FaceEngine:
         return None, None
 
 
+def _run_self_test(engine) -> None:
+    """Enrollment/Test-time inference check; clear error, never silent.
+    Fake engines in tests may not implement self_test."""
+    check = getattr(engine, "self_test", None)
+    if check is not None:
+        try:
+            check()
+        except Exception as exc:
+            raise ValueError(str(exc)) from exc
+
+
 def enroll_from_image(slot: str, image_path, engine=None,
                       home: Path | None = None, imread=None) -> list[float]:
     """Enroll one slot from a photo file. Raises ValueError with a
@@ -225,6 +264,7 @@ def enroll_from_image(slot: str, image_path, engine=None,
     if frame is None:
         raise ValueError(f"could not read image file: {image_path}")
     engine = engine or FaceEngine()
+    _run_self_test(engine)
     embedding, _face = engine.embed(frame)
     if embedding is None:
         raise ValueError(
@@ -240,6 +280,7 @@ def enroll_from_frames(slot: str, frames, engine=None,
     """Enroll from an iterable of camera frames, retrying until a face
     is found. `on_progress(tried)` is called per frame for UI feedback."""
     engine = engine or FaceEngine()
+    _run_self_test(engine)
     tried = 0
     for frame in frames:
         if frame is None:
@@ -270,7 +311,7 @@ def _movement(face_a: list, face_b: list) -> float:
 def verify(camera_index: int = 0, home: Path | None = None,
            timeout: float = ATTEMPT_TIMEOUT, require_liveness: bool = True,
            engine: FaceEngine | None = None, capture=None,
-           record_attempt: bool = True) -> dict:
+           record_attempt: bool = True, run_self_test: bool = False) -> dict:
     """One verification attempt. NEVER raises; never grants on error.
 
     Returns {"match": bool, "score": float, "slot": str|None, "reason": str}
@@ -291,6 +332,8 @@ def verify(camera_index: int = 0, home: Path | None = None,
                 result["reason"] = "models missing"
                 return result
             engine = FaceEngine()
+        if run_self_test:
+            _run_self_test(engine)
 
         deadline = time.monotonic() + timeout
         first_face = None

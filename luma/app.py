@@ -464,7 +464,8 @@ class LumaWindow(Adw.ApplicationWindow):
                     result = face_mod.verify(
                         camera_index=self.settings.camera_index,
                         require_liveness=self.settings.face_liveness,
-                        record_attempt=False)
+                        record_attempt=False,
+                        run_self_test=True)
                 msg = (f"Test: {'MATCH ✓' if result['match'] else 'no match'} "
                        f"(confidence {result['score']:.2f}, {result['reason']})")
             except Exception as exc:

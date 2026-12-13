@@ -222,3 +222,27 @@ def test_controller_borrow_camera_pauses_and_resumes():
     except RuntimeError:
         pass
     assert c._camera_paused is False
+
+
+def test_self_test_failure_is_clear_not_silent(tmp_path):
+    # Regression: int8 SFace loaded on OpenCV 4.6 but feature() exploded
+    # mid-enrollment (getLayerData id=-1). Self-test must surface clearly.
+    class BrokenEngine(FakeEngine):
+        def self_test(self):
+            raise RuntimeError("face models cannot run on this system's "
+                               "OpenCV 4.6.0 (getLayerData)")
+    img = tmp_path / "me.jpg"
+    img.write_bytes(b"x")
+    try:
+        face.enroll_from_image("glasses", img, engine=BrokenEngine([1.0]),
+                               home=tmp_path, imread=lambda _p: object())
+        raise AssertionError("should have raised")
+    except ValueError as exc:
+        assert "cannot run" in str(exc)
+    assert face.enrolled_slots(tmp_path) == []
+    # Test-recognition path: fails through, never grants, clear reason.
+    face.save_embedding("glasses", [1.0, 0.0], home=tmp_path)
+    r = face.verify(home=tmp_path, engine=BrokenEngine([1.0, 0.0]),
+                    capture=lambda: object(), record_attempt=False,
+                    run_self_test=True)
+    assert not r["match"] and "cannot run" in r["reason"]

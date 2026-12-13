@@ -63,6 +63,13 @@ If anything misbehaves: `Ctrl+Alt+F3`, log in with your password, then
 sudo luma-pam-install disable
 ```
 
+**v1.0.2 fix:** face enrollment failed on Mint/noble with an OpenCV
+`getLayerData` error — the int8 SFace model uses quantized ops that
+distro OpenCV 4.6 cannot run. Luma now ships the fp32 SFace model
+(deb is bigger, ~35 MB) and self-tests both models with a real forward
+pass before enrollment/Test recognition, so a broken inference stack
+says so clearly instead of failing mid-enrollment.
+
 **v1.0.1 fixes:** enrollment capture now pauses auto-brightness capture
 instead of fighting it for the webcam (640×480, gentler face detection,
 live feedback); photo import uses a proper GTK4 file dialog with error
@@ -80,8 +87,8 @@ test login.
 ### Linux Mint / Ubuntu (.deb — recommended)
 
 ```bash
-curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.1/luma_1.0.1_all.deb
-sudo apt install ./luma_1.0.1_all.deb
+curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.2/luma_1.0.2_all.deb
+sudo apt install ./luma_1.0.2_all.deb
 luma --check   # diagnostics: camera, backlight, models
 luma
 ```
@@ -94,9 +101,9 @@ then log back in). Without it, Luma falls back to systemd-logind's
 ### AppImage (other Linux)
 
 ```bash
-curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.1/Luma-1.0.1-x86_64.AppImage
-chmod +x Luma-1.0.1-x86_64.AppImage
-./Luma-1.0.1-x86_64.AppImage
+curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.2/Luma-1.0.2-x86_64.AppImage
+chmod +x Luma-1.0.2-x86_64.AppImage
+./Luma-1.0.2-x86_64.AppImage
 ```
 
 The AppImage bundles Luma, OpenCV and the face models. GTK4 + Libadwaita +
@@ -125,8 +132,8 @@ Headless mode: `luma --daemon`. Diagnostics: `luma --check`.
 ```bash
 sh packaging/fetch-models.sh   # YuNet + SFace ONNX, SHA-pinned
 python3 -m pytest tests -q
-sh packaging/build-deb.sh 1.0.1
-sh packaging/build-appimage.sh 1.0.1
+sh packaging/build-deb.sh 1.0.2
+sh packaging/build-appimage.sh 1.0.2
 ```
 
 Python 3.10+, GTK4 + Libadwaita, OpenCV (V4L2). MIT licensed; face models

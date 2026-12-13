@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "luma"
-version = "1.0.1"
+version = "1.0.2"
 description = "Webcam-powered auto brightness for Linux, with optional face unlock"
 readme = "README.md"
 license = { text = "MIT" }
