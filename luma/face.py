@@ -16,7 +16,9 @@ Safety design (Oliver was burned by Howdy spamming login):
 
 Recognition: OpenCV YuNet detector + SFace recognizer (fp32 ONNX —
 the int8 SFace model uses QLinearConv/com.microsoft ops that distro
-OpenCV 4.6 DNN cannot run: getLayerData id=-1, seen on Mint/noble),
+OpenCV 4.6 DNN cannot run: getLayerData id=-1, seen on Mint/noble;
+YuNet 2023mar likewise needs OpenCV >=4.8, so the detector is the
+2022mar model that OpenCV 4.6's FaceDetectorYN was built for),
 Apache-2.0 via OpenCV Zoo), cosine similarity, threshold 0.363
 (the SFace authors' recommended operating point; we use 0.40 to be
 a bit stricter for unlock).
@@ -40,7 +42,7 @@ DETECT_THRESHOLD = 0.6     # YuNet score; 0.9 was far too strict for old
                            # laptop webcams (enrollment found no face)
 
 MODEL_FILES = {
-    "detector": "face_detection_yunet_2023mar.onnx",
+    "detector": "face_detection_yunet_2022mar.onnx",
     "recognizer": "face_recognition_sface_2021dec.onnx",
 }
 

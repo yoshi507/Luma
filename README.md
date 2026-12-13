@@ -65,7 +65,8 @@ sudo luma-pam-install disable
 
 **v1.0.2 fix:** face enrollment failed on Mint/noble with an OpenCV
 `getLayerData` error — the int8 SFace model uses quantized ops that
-distro OpenCV 4.6 cannot run. Luma now ships the fp32 SFace model
+distro OpenCV 4.6 cannot run, and YuNet 2023mar needs OpenCV ≥4.8.
+Luma now ships the fp32 SFace model + YuNet 2022mar detector
 (deb is bigger, ~35 MB) and self-tests both models with a real forward
 pass before enrollment/Test recognition, so a broken inference stack
 says so clearly instead of failing mid-enrollment.
