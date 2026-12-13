@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import sys
 import threading
+import time
+import traceback
 
 import gi
 
@@ -76,7 +80,11 @@ def _switch_row(title, subtitle, value, on_change):
     if subtitle:
         texts.append(_label(subtitle, "dim"))
     switch = Gtk.Switch(active=bool(value), valign=Gtk.Align.CENTER)
-    switch.connect("notify::active", lambda s, _p: on_change(s.get_active()))
+    # Keep the handler id so programmatic set_active() can block it —
+    # otherwise flipping a switch in code re-fires the handler (the
+    # v1.0.0 face-toggle bug: set_active(False) ran pkexec disable).
+    switch._luma_handler = switch.connect(
+        "notify::active", lambda s, _p: on_change(s.get_active()))
     row.append(texts)
     row.append(switch)
     return row, switch
@@ -101,7 +109,9 @@ class LumaWindow(Adw.ApplicationWindow):
         outer.set_margin_top(16); outer.set_margin_bottom(16)
         outer.set_margin_start(16); outer.set_margin_end(16)
         scroll.set_child(outer)
-        toolbar.set_content(scroll)
+        self.toast_overlay = Adw.ToastOverlay()
+        self.toast_overlay.set_child(scroll)
+        toolbar.set_content(self.toast_overlay)
         self.set_content(toolbar)
 
         # Hero / main toggle
@@ -235,9 +245,49 @@ class LumaWindow(Adw.ApplicationWindow):
             "Luma running in the system tray.", "dim"))
         GLib.timeout_add(500, self._refresh)
 
+    # -- helpers -----------------------------------------------------------
+    @staticmethod
+    def _set_switch(switch, value):
+        """Set a switch without firing its notify::active handler."""
+        handler = getattr(switch, "_luma_handler", None)
+        if handler is not None:
+            switch.handler_block(handler)
+        try:
+            switch.set_active(bool(value))
+        finally:
+            if handler is not None:
+                switch.handler_unblock(handler)
+
+    def _toast(self, msg):
+        try:
+            self.toast_overlay.add_toast(Adw.Toast(title=msg, timeout=6))
+        except Exception:
+            pass
+
+    def _face_message(self, msg, toast=False):
+        """Persistent face-unlock feedback. Kept in its own label so the
+        enrollment summary refresh can never overwrite it (v1.0.0 bug)."""
+        print(f"[luma] {msg}", flush=True)
+        if hasattr(self, "face_message"):
+            self.face_message.set_label(msg)
+        if toast:
+            self._toast(msg)
+
+    def _guarded(self, fn):
+        """Wrap a UI callback so exceptions surface in the UI + log
+        instead of dying silently on stderr (v1.0.0 import bug)."""
+        def wrapper(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except Exception as exc:
+                traceback.print_exc()
+                self._face_message(f"Error: {exc}", toast=True)
+        return wrapper
+
     # -- face unlock -------------------------------------------------------
     def _face_card(self):
         from . import face as face_mod
+        from . import pam_install
 
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         card.add_css_class("card")
@@ -250,6 +300,7 @@ class LumaWindow(Adw.ApplicationWindow):
             "of you might fool it despite the movement check — keep a "
             "strong password.", "dim"))
         self.face_status = _label("", "dim")
+        self.face_message = _label("", "accent")
         for slot, label in (("glasses", "With glasses"), ("no_glasses", "Without glasses")):
             row = Gtk.Box(spacing=8)
             lab = _label(label)
@@ -257,131 +308,200 @@ class LumaWindow(Adw.ApplicationWindow):
             row.append(lab)
             cap = Gtk.Button(label="Capture")
             cap.add_css_class("pill")
-            cap.connect("clicked", lambda _b, s=slot: self._face_enroll(s, None))
+            cap.connect("clicked", self._guarded(
+                lambda _b, s=slot: self._face_enroll(s, None)))
             row.append(cap)
             imp = Gtk.Button(label="Import photo")
             imp.add_css_class("pill")
-            imp.connect("clicked", lambda _b, s=slot: self._face_import(s))
+            imp.connect("clicked", self._guarded(
+                lambda _b, s=slot: self._face_import(s)))
             row.append(imp)
             card.append(row)
         btns = Gtk.Box(spacing=8, homogeneous=True)
         test = Gtk.Button(label="Test recognition")
         test.add_css_class("pill")
-        test.connect("clicked", lambda _b: self._face_test())
+        test.connect("clicked", self._guarded(lambda _b: self._face_test()))
         btns.append(test)
         delete = Gtk.Button(label="Delete enrollment")
         delete.add_css_class("pill")
         delete.add_css_class("destructive-action")
-        delete.connect("clicked", lambda _b: self._face_delete())
+        delete.connect("clicked", self._guarded(lambda _b: self._face_delete()))
         btns.append(delete)
         card.append(btns)
+        # Toggle reflects the actual PAM marker state on disk, not a
+        # cached setting that can drift from reality.
+        actual = pam_install.is_enabled()
+        if actual != self.settings.face_unlock_enabled:
+            self.settings.face_unlock_enabled = actual
+            self.settings.save()
         row, self.face_toggle = _switch_row(
             "Enable face unlock for login & screensaver",
             "Off by default. Asks for admin password; backs up PAM config",
-            self.settings.face_unlock_enabled, self._on_face_toggle)
+            actual, self._guarded(self._on_face_toggle))
         card.append(row)
         card.append(self.face_status)
+        card.append(self.face_message)
         self._refresh_face_status(face_mod)
         return card
 
     def _refresh_face_status(self, face_mod=None):
+        """Enrollment summary only — never touches face_message."""
         from . import face as fm
+        from . import pam_install
 
         face_mod = face_mod or fm
         slots = face_mod.enrolled_slots()
         names = {"glasses": "with glasses", "no_glasses": "without glasses"}
         enrolled = ", ".join(names.get(s, s) for s in slots) or "none yet"
         models = "models ready" if face_mod.models_available() else "models missing"
-        self.face_status.set_label(f"Enrolled: {enrolled} · {models} · "
+        pam = "PAM enabled" if pam_install.is_enabled() else "PAM not enabled"
+        self.face_status.set_label(f"Enrolled: {enrolled} · {models} · {pam} · "
                                    "attempts: max 3, then password/PIN")
 
     def _face_enroll(self, slot, image_path):
+        label = "with glasses" if slot == "glasses" else "without glasses"
+        self._face_message(
+            f"Enrolling '{label}' from photo…" if image_path else
+            f"Enrolling '{label}' — look at the camera, move closer if needed…")
+
         def work():
             from . import face as face_mod
-            from .camera import Camera
 
             try:
-                engine = face_mod.FaceEngine()
                 if image_path:
-                    import cv2
-
-                    frame = cv2.imread(image_path)
-                    embedding, _f = engine.embed(frame) if frame is not None else (None, None)
+                    face_mod.enroll_from_image(slot, image_path)
                 else:
-                    cam = Camera(self.settings.camera_index)
-                    if not cam.open():
-                        raise RuntimeError(cam.error or "camera unavailable")
-                    embedding = None
-                    try:
-                        for _ in range(30):
-                            frame, _e, _g = cam.capture()
-                            if frame is not None:
-                                embedding, _f = engine.embed(frame)
-                                if embedding is not None:
-                                    break
-                    finally:
-                        cam.close()
-                if embedding is None:
-                    raise RuntimeError("no face found — face the camera / pick a clearer photo")
-                face_mod.save_embedding(slot, embedding)
-                msg = f"Enrolled '{slot}' ✓ (photo itself was not saved)"
+                    from .camera import Camera
+
+                    # Pause auto-brightness capture first: it holds the
+                    # V4L2 device open, and a second open contends.
+                    with self.controller.borrow_camera():
+                        cam = Camera(self.settings.camera_index,
+                                     width=640, height=480)
+                        if not cam.open():
+                            raise RuntimeError(
+                                (cam.error or "camera unavailable") +
+                                " — close other apps using the webcam and retry")
+                        try:
+                            def frames():
+                                deadline = time.monotonic() + 10
+                                warmed = 0
+                                while time.monotonic() < deadline:
+                                    frame, _e, _g = cam.capture()
+                                    if frame is None:
+                                        time.sleep(0.05)
+                                        continue
+                                    warmed += 1
+                                    if warmed <= 8:
+                                        continue  # exposure warmup
+                                    yield frame
+                                    time.sleep(0.08)
+
+                            def progress(tried):
+                                if tried % 10 == 0:
+                                    GLib.idle_add(lambda t=tried: self._face_message(
+                                        f"Looking for your face… ({t} frames, "
+                                        "face the camera, good light helps)"))
+
+                            face_mod.enroll_from_frames(
+                                slot, frames(), on_progress=progress)
+                        finally:
+                            cam.close()
+                msg = f"Enrolled '{label}' ✓ (photo itself was not saved)"
             except Exception as exc:
+                traceback.print_exc()
                 msg = f"Enrollment failed: {exc}"
-            GLib.idle_add(lambda: (self.face_status.set_label(msg),
+            GLib.idle_add(lambda: (self._face_message(msg, toast=True),
                                    self._refresh_face_status()))
 
-        self.face_status.set_label("Enrolling… look at the camera")
         threading.Thread(target=work, daemon=True).start()
 
     def _face_import(self, slot):
-        chooser = Gtk.FileChooserNative(title="Choose a face photo",
-                                        parent=self,
-                                        action=Gtk.FileChooserAction.OPEN,
-                                        accept_label="Import")
+        dialog = Gtk.FileDialog(title="Choose a face photo", modal=True)
         filt = Gtk.FileFilter()
-        filt.set_name("Images")
-        filt.add_mime_type("image/*")
-        chooser.add_filter(filt)
+        filt.set_name("Images (JPEG, PNG, WebP)")
+        for mime in ("image/jpeg", "image/png", "image/webp"):
+            filt.add_mime_type(mime)
+        for pattern in ("*.jpg", "*.jpeg", "*.png", "*.webp"):
+            filt.add_pattern(pattern)
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(filt)
+        dialog.set_filters(filters)
+        dialog.set_default_filter(filt)
 
-        def done(dialog, response):
-            if response == Gtk.ResponseType.ACCEPT:
-                f = dialog.get_file()
-                if f:
-                    self._face_enroll(slot, f.get_path())
-            dialog.destroy()
+        def done(dlg, result):
+            try:
+                gfile = dlg.open_finish(result)
+            except GLib.Error as exc:
+                if exc.code == Gtk.DialogError.DISMISSED:
+                    self._face_message("Import cancelled — nothing changed.")
+                else:
+                    self._face_message(f"Import failed: {exc.message}", toast=True)
+                return
+            except Exception as exc:
+                traceback.print_exc()
+                self._face_message(f"Import failed: {exc}", toast=True)
+                return
+            path = gfile.get_path() if gfile else None
+            if not path:
+                self._face_message(
+                    "Import failed: that file has no local path Luma can "
+                    "read — copy it to your Pictures folder and retry.",
+                    toast=True)
+                return
+            self._face_enroll(slot, path)
 
-        chooser.connect("response", done)
-        chooser.show()
+        dialog.open(self, None, done)
 
     def _face_test(self):
+        self._face_message("Testing… look at the camera and move slightly")
+
         def work():
             from . import face as face_mod
 
-            result = face_mod.verify(camera_index=self.settings.camera_index,
-                                     require_liveness=self.settings.face_liveness,
-                                     record_attempt=False)
-            msg = (f"Test: {'MATCH ✓' if result['match'] else 'no match'} "
-                   f"(confidence {result['score']:.2f}, {result['reason']})")
-            GLib.idle_add(lambda: self.face_status.set_label(msg))
+            try:
+                with self.controller.borrow_camera():
+                    result = face_mod.verify(
+                        camera_index=self.settings.camera_index,
+                        require_liveness=self.settings.face_liveness,
+                        record_attempt=False)
+                msg = (f"Test: {'MATCH ✓' if result['match'] else 'no match'} "
+                       f"(confidence {result['score']:.2f}, {result['reason']})")
+            except Exception as exc:
+                traceback.print_exc()
+                msg = f"Test failed: {exc}"
+            GLib.idle_add(lambda: self._face_message(msg, toast=True))
 
-        self.face_status.set_label("Testing… look at the camera and move slightly")
         threading.Thread(target=work, daemon=True).start()
 
     def _face_delete(self):
         from . import face as face_mod
+        from . import pam_install
 
         face_mod.delete_enrollment()
-        self.face_status.set_label("Enrollment deleted.")
+        msg = "Enrollment deleted."
+        if pam_install.is_enabled():
+            msg += (" Face unlock is still enabled in PAM, but with no "
+                    "enrollment it falls straight through to password — "
+                    "turn the toggle off to remove it fully.")
+        self._face_message(msg, toast=True)
         self._refresh_face_status()
 
     def _on_face_toggle(self, active):
-        if active:
-            from . import face as face_mod
+        from . import face as face_mod
+        from . import pam_install
 
+        if active:
+            if pam_install.is_enabled():
+                self._face_message("Face unlock is already enabled.")
+                return
             if not face_mod.enrolled_slots():
-                self.face_status.set_label(
-                    "Enroll at least one photo and test it before enabling.")
-                self.face_toggle.set_active(False)
+                # Guarded set: must NOT re-fire this handler (that ran
+                # pkexec disable and asked for a pointless password).
+                self._set_switch(self.face_toggle, False)
+                self._face_message(
+                    "Enroll at least one photo (Capture or Import) and "
+                    "Test recognition before enabling.", toast=True)
                 return
             dialog = Adw.AlertDialog(
                 heading="Enable face unlock?",
@@ -394,33 +514,72 @@ class LumaWindow(Adw.ApplicationWindow):
             dialog.add_response("cancel", "Cancel")
             dialog.add_response("enable", "Enable")
             dialog.set_response_appearance("enable", Adw.ResponseAppearance.SUGGESTED)
-            dialog.connect("response", lambda _d, r: self._face_pam(
-                r == "enable"))
+
+            def on_response(_d, response):
+                if response == "enable":
+                    self._face_pam(True)
+                else:
+                    # Cancel is a no-op: no pkexec, no password prompt.
+                    self._set_switch(self.face_toggle, pam_install.is_enabled())
+                    self._face_message("Cancelled — face unlock unchanged.")
+
+            dialog.connect("response", self._guarded(on_response))
             dialog.present(self)
         else:
+            if not pam_install.is_enabled():
+                self._face_message("Face unlock is already off.")
+                return
             self._face_pam(False)
 
     def _face_pam(self, enable):
-        def work():
-            import os
+        from . import pam_install
 
-            cmd = ["pkexec", "luma-pam-install", "enable" if enable else "disable"]
+        self.face_toggle.set_sensitive(False)
+        self._face_message(
+            f"{'Enabling' if enable else 'Disabling'} face unlock — "
+            "waiting for admin password…")
+
+        def work():
+            ok = False
             if os.environ.get("APPIMAGE"):
                 msg = ("Face unlock PAM enabling needs the .deb install "
                        "(AppImage path isn't stable enough for login).")
-                ok = False
             else:
+                helper = shutil.which("luma-pam-install") or "/usr/bin/luma-pam-install"
+                cmd = ["pkexec", helper, "enable" if enable else "disable"]
                 try:
-                    r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-                    ok = r.returncode == 0
-                    msg = (r.stdout or r.stderr).strip() or "Done."
+                    r = subprocess.run(cmd, capture_output=True, text=True,
+                                       timeout=120)
+                    out = "\n".join(x for x in (r.stdout.strip(),
+                                                r.stderr.strip()) if x)
+                    actual = pam_install.is_enabled()
+                    ok = r.returncode == 0 and actual == enable
+                    if ok:
+                        msg = (f"Face unlock {'enabled ✓' if enable else 'disabled ✓'}"
+                               + (f"\n{out}" if out else ""))
+                    elif r.returncode in (126, 127):
+                        msg = ("Admin password cancelled or not authorised — "
+                               "face unlock unchanged.")
+                    else:
+                        msg = (f"{'Enable' if enable else 'Disable'} failed "
+                               f"(exit {r.returncode}): {out or 'no output'}")
+                except FileNotFoundError:
+                    msg = "pkexec not found — install policykit-1, or run: " \
+                          f"sudo luma-pam-install {'enable' if enable else 'disable'}"
                 except Exception as exc:
-                    ok, msg = False, f"Failed: {exc}"
-            if ok:
-                self._set("face_unlock_enabled", enable)
-            GLib.idle_add(lambda: (self.face_status.set_label(msg),
-                                   self.face_toggle.set_active(
-                                       self.settings.face_unlock_enabled)))
+                    traceback.print_exc()
+                    msg = f"Failed: {exc}"
+
+            def finish():
+                actual = pam_install.is_enabled()
+                self.settings.face_unlock_enabled = actual
+                self.settings.save()
+                self._set_switch(self.face_toggle, actual)
+                self.face_toggle.set_sensitive(True)
+                self._face_message(msg, toast=True)
+                self._refresh_face_status()
+
+            GLib.idle_add(finish)
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -464,7 +623,7 @@ class LumaWindow(Adw.ApplicationWindow):
     def _refresh(self):
         snap = self.controller.snapshot()
         if self.toggle.get_active() != snap["enabled"]:
-            self.toggle.set_active(snap["enabled"])
+            self._set_switch(self.toggle, snap["enabled"])
         self.status.set_label(snap["status"])
         if snap["camera_active"]:
             self.cam_dot.set_label("● camera on")

@@ -5,6 +5,7 @@ never touches the camera or sysfs directly.
 """
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 
@@ -28,6 +29,7 @@ class Controller:
         self._pre_auto_brightness: float | None = None
         self._last_set: float | None = None
         self._override_until = 0.0
+        self._camera_paused = False
         self.state = {
             "enabled": False,
             "camera_active": False,
@@ -75,6 +77,26 @@ class Controller:
                     self._last_set = self._pre_auto_brightness
         self.settings.save()
 
+    @contextlib.contextmanager
+    def borrow_camera(self):
+        """Pause auto-brightness capture and release the V4L2 device so
+        face enrollment/test can open the same webcam. Without this the
+        second open contends with the controller's continuous capture
+        and enrollment silently gets no usable frames. Auto brightness
+        resumes (reopening the camera) on exit, even on error."""
+        with self._lock:
+            self._camera_paused = True
+            self.camera.close()
+            self.state["camera_active"] = False
+            if self.state["enabled"]:
+                self.state["status"] = "Camera in use by Face Unlock…"
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._camera_paused = False
+                self._last_sample = 0.0  # resample promptly on resume
+
     def apply_settings(self) -> None:
         """Called after settings change; reopen camera if index changed."""
         if self.camera.index != self.settings.camera_index:
@@ -117,6 +139,8 @@ class Controller:
             self.state["current_brightness"] = current
             if not enabled:
                 return
+            if self._camera_paused:
+                return  # face enrollment/test owns the webcam right now
             if self.backlight is None:
                 self.backlight = bl.detect_backlight()
                 self.state["backlight_name"] = \

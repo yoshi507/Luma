@@ -34,6 +34,8 @@ ATTEMPT_WINDOW = 120.0     # seconds
 COOLDOWN = 300.0           # seconds after 3 failed attempts
 ATTEMPT_TIMEOUT = 6.0      # hard per-attempt deadline
 MATCH_THRESHOLD = 0.40     # cosine similarity
+DETECT_THRESHOLD = 0.6     # YuNet score; 0.9 was far too strict for old
+                           # laptop webcams (enrollment found no face)
 
 MODEL_FILES = {
     "detector": "face_detection_yunet_2023mar.onnx",
@@ -171,27 +173,87 @@ class FaceEngine:
     """YuNet + SFace wrapper. Raises on missing model/OpenCV; callers in
     the auth path catch everything and fail through to password."""
 
-    def __init__(self):
+    def __init__(self, detect_threshold: float = DETECT_THRESHOLD):
         import cv2
 
         self.cv2 = cv2
         d = model_dir()
         self.detector = cv2.FaceDetectorYN.create(
-            str(d / MODEL_FILES["detector"]), "", (320, 320), 0.9, 0.3, 5000)
+            str(d / MODEL_FILES["detector"]), "", (320, 320),
+            detect_threshold, 0.3, 5000)
         self.recognizer = cv2.FaceRecognizerSF.create(
             str(d / MODEL_FILES["recognizer"]), "")
 
     def embed(self, frame) -> tuple[list[float] | None, list | None]:
-        """Return (embedding, face_row) for the largest face, else (None, None)."""
-        h, w = frame.shape[:2]
-        self.detector.setInputSize((w, h))
-        _retval, faces = self.detector.detect(frame)
-        if faces is None or len(faces) == 0:
+        """Return (embedding, face_row) for the largest face, else (None, None).
+
+        Small/soft webcam frames are retried upscaled 2x — YuNet often
+        misses faces at 320x240 on old laptop cameras. Landmarks from an
+        upscaled detection are scaled back to original coordinates.
+        """
+        if frame is None:
             return None, None
-        face = max(faces, key=lambda f: f[2] * f[3])  # largest bbox
-        aligned = self.recognizer.alignCrop(frame, face)
-        feature = self.recognizer.feature(aligned)
-        return [float(x) for x in feature.flatten()], [float(x) for x in face]
+        h, w = frame.shape[:2]
+        attempts = [(frame, 1.0)]
+        if max(w, h) < 960:
+            attempts.append((self.cv2.resize(frame, (w * 2, h * 2),
+                                             interpolation=self.cv2.INTER_CUBIC), 2.0))
+        for img, scale in attempts:
+            ih, iw = img.shape[:2]
+            self.detector.setInputSize((iw, ih))
+            _retval, faces = self.detector.detect(img)
+            if faces is None or len(faces) == 0:
+                continue
+            face = max(faces, key=lambda f: f[2] * f[3])  # largest bbox
+            aligned = self.recognizer.alignCrop(img, face)
+            feature = self.recognizer.feature(aligned)
+            row = [float(x) / scale if i < 14 else float(x)
+                   for i, x in enumerate(face)]
+            return [float(x) for x in feature.flatten()], row
+        return None, None
+
+
+def enroll_from_image(slot: str, image_path, engine=None,
+                      home: Path | None = None, imread=None) -> list[float]:
+    """Enroll one slot from a photo file. Raises ValueError with a
+    user-facing reason (unreadable file / no face) — never silent."""
+    if imread is None:
+        import cv2
+
+        imread = cv2.imread
+    frame = imread(str(image_path))
+    if frame is None:
+        raise ValueError(f"could not read image file: {image_path}")
+    engine = engine or FaceEngine()
+    embedding, _face = engine.embed(frame)
+    if embedding is None:
+        raise ValueError(
+            "no face found in that photo — pick a clear, front-facing "
+            "photo with your face large in the frame and good light")
+    save_embedding(slot, embedding, home=home)
+    return embedding
+
+
+def enroll_from_frames(slot: str, frames, engine=None,
+                       home: Path | None = None,
+                       on_progress=None) -> list[float]:
+    """Enroll from an iterable of camera frames, retrying until a face
+    is found. `on_progress(tried)` is called per frame for UI feedback."""
+    engine = engine or FaceEngine()
+    tried = 0
+    for frame in frames:
+        if frame is None:
+            continue
+        tried += 1
+        if on_progress is not None:
+            on_progress(tried)
+        embedding, _face = engine.embed(frame)
+        if embedding is not None:
+            save_embedding(slot, embedding, home=home)
+            return embedding
+    raise ValueError(
+        f"no face found in {tried} camera frames — face the camera, "
+        "move closer, and make sure there's light on your face")
 
 
 def _movement(face_a: list, face_b: list) -> float:
@@ -236,7 +298,7 @@ def verify(camera_index: int = 0, home: Path | None = None,
         if capture is None:
             from .camera import Camera
 
-            cam = Camera(camera_index)
+            cam = Camera(camera_index, width=640, height=480)
             if not cam.open():
                 result["reason"] = cam.error or "camera unavailable"
                 if record_attempt:

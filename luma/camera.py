@@ -25,8 +25,10 @@ def list_cameras() -> list[tuple[int, str]]:
 
 
 class Camera:
-    def __init__(self, index: int = 0):
+    def __init__(self, index: int = 0, width: int = 320, height: int = 240):
         self.index = index
+        self.width = width
+        self.height = height
         self._cap = None
         self.error: str | None = None
 
@@ -48,8 +50,8 @@ class Camera:
         # Small frames are plenty for ambient sensing and keep CPU/RAM low
         # on old hardware. Ask for manual-ish exposure where supported so
         # readings are steadier; compensation handles the rest.
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 320)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 240)
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         self._cap = cap
         self.error = None

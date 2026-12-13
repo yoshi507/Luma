@@ -70,6 +70,18 @@ def disable(pam_dir: Path = PAM_DIR, dry_run: bool = False) -> list[str]:
     return actions
 
 
+def is_enabled(pam_dir: Path = PAM_DIR) -> bool:
+    """Actual on-disk state: True if any supported service carries the
+    luma marker. The UI toggle reflects this, not a cached setting."""
+    for path in _targets(pam_dir):
+        try:
+            if MARKER in path.read_text():
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def status(pam_dir: Path = PAM_DIR) -> list[str]:
     out = []
     for svc in SERVICES:
@@ -98,6 +110,9 @@ def main(argv=None) -> int:
               file=sys.stderr)
         return 1
     print("\n".join(lines))
+    if args.action == "enable" and not args.dry_run and not is_enabled():
+        print("Face unlock is NOT enabled (see above).", file=sys.stderr)
+        return 1
     if args.action == "enable" and not args.dry_run:
         print("Face unlock enabled. Password/PIN still works as fallback. "
               "Recovery: Ctrl+Alt+F3 -> sudo luma-pam-install disable")

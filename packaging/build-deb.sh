@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eux
 cd "$(dirname "$0")/.."
-VERSION="${1:-1.0.0}"
+VERSION="${1:-1.0.1}"
 sh packaging/fetch-models.sh
 ROOT="dist/deb-root"
 rm -rf "$ROOT" dist/*.deb

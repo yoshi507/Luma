@@ -118,3 +118,107 @@ def test_pam_enable_disable_roundtrip(tmp_path):
     pam_install.disable(pam)
     assert pam_install.MARKER not in (pam / "lightdm").read_text()
     assert "pam_unix" in (pam / "lightdm").read_text()
+
+
+def test_enroll_from_image_import(tmp_path):
+    # Synthetic photo: fake reader + fake engine (no OpenCV needed).
+    img = tmp_path / "me.jpg"
+    img.write_bytes(b"not really a jpeg")
+    emb = face.enroll_from_image(
+        "glasses", img, engine=FakeEngine([0.3, 0.4]),
+        home=tmp_path, imread=lambda _p: object())
+    assert emb == [0.3, 0.4]
+    assert face.enrolled_slots(tmp_path) == ["glasses"]
+    # Unreadable file -> clear error, nothing enrolled.
+    try:
+        face.enroll_from_image("no_glasses", tmp_path / "missing.png",
+                               engine=FakeEngine([1.0]), home=tmp_path,
+                               imread=lambda _p: None)
+        raise AssertionError("should have raised")
+    except ValueError as exc:
+        assert "could not read" in str(exc)
+    # No face in photo -> clear error.
+    class NoFace:
+        def embed(self, frame):
+            return None, None
+    try:
+        face.enroll_from_image("no_glasses", img, engine=NoFace(),
+                               home=tmp_path, imread=lambda _p: object())
+        raise AssertionError("should have raised")
+    except ValueError as exc:
+        assert "no face found" in str(exc)
+    assert face.enrolled_slots(tmp_path) == ["glasses"]
+
+
+def test_enroll_from_frames_retries_and_progress(tmp_path):
+    calls = {"n": 0}
+
+    class ThirdTime:
+        def embed(self, frame):
+            calls["n"] += 1
+            return ([1.0, 0.0], [0] * 14) if calls["n"] >= 3 else (None, None)
+
+    seen = []
+    emb = face.enroll_from_frames(
+        "no_glasses", [object(), None, object(), object()],
+        engine=ThirdTime(), home=tmp_path, on_progress=seen.append)
+    assert emb == [1.0, 0.0] and seen == [1, 2, 3]
+    assert face.enrolled_slots(tmp_path) == ["no_glasses"]
+    # No face in any frame -> clear error mentioning frame count.
+    class NoFace:
+        def embed(self, frame):
+            return None, None
+    try:
+        face.enroll_from_frames("glasses", [object()] * 5,
+                                engine=NoFace(), home=tmp_path)
+        raise AssertionError("should have raised")
+    except ValueError as exc:
+        assert "no face found in 5" in str(exc)
+
+
+def test_pam_is_enabled_reflects_marker(tmp_path):
+    pam = tmp_path / "pam.d"
+    pam.mkdir()
+    (pam / "lightdm").write_text("auth requisite pam_unix.so\n")
+    assert pam_install.is_enabled(pam) is False
+    pam_install.enable(pam)
+    assert pam_install.is_enabled(pam) is True
+    pam_install.disable(pam)
+    assert pam_install.is_enabled(pam) is False
+    # No services at all -> False, enable reports nothing changed.
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert pam_install.is_enabled(empty) is False
+    assert "Nothing changed" in pam_install.enable(empty)[0]
+
+
+def test_controller_borrow_camera_pauses_and_resumes():
+    from luma.controller import Controller
+    from luma.settings import Settings
+
+    c = Controller(Settings())
+    c.state["enabled"] = True
+
+    class FakeCam:
+        index = 0
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    c.camera = FakeCam()
+    with c.borrow_camera():
+        assert c._camera_paused is True
+        assert c.camera.closed is True
+        assert c.state["camera_active"] is False
+        # Tick while paused must not reopen/sample the camera.
+        c._tick(0.25)
+        assert c.camera.closed is True
+    assert c._camera_paused is False
+    # Resume even when the borrower raises.
+    try:
+        with c.borrow_camera():
+            raise RuntimeError("boom")
+    except RuntimeError:
+        pass
+    assert c._camera_paused is False

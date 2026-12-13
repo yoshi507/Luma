@@ -63,6 +63,13 @@ If anything misbehaves: `Ctrl+Alt+F3`, log in with your password, then
 sudo luma-pam-install disable
 ```
 
+**v1.0.1 fixes:** enrollment capture now pauses auto-brightness capture
+instead of fighting it for the webcam (640×480, gentler face detection,
+live feedback); photo import uses a proper GTK4 file dialog with error
+reporting; the enable toggle no longer asks for your admin password and
+then silently does nothing — it reflects the real PAM state and shows
+the exact result.
+
 Safe test order: enroll → **Test recognition** in the app until it
 matches reliably → enable the toggle → lock the screen and test the
 screensaver unlock first (password still works) → only then reboot and
@@ -73,8 +80,8 @@ test login.
 ### Linux Mint / Ubuntu (.deb — recommended)
 
 ```bash
-curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.0/luma_1.0.0_all.deb
-sudo apt install ./luma_1.0.0_all.deb
+curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.1/luma_1.0.1_all.deb
+sudo apt install ./luma_1.0.1_all.deb
 luma --check   # diagnostics: camera, backlight, models
 luma
 ```
@@ -87,9 +94,9 @@ then log back in). Without it, Luma falls back to systemd-logind's
 ### AppImage (other Linux)
 
 ```bash
-curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.0/Luma-1.0.0-x86_64.AppImage
-chmod +x Luma-1.0.0-x86_64.AppImage
-./Luma-1.0.0-x86_64.AppImage
+curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.1/Luma-1.0.1-x86_64.AppImage
+chmod +x Luma-1.0.1-x86_64.AppImage
+./Luma-1.0.1-x86_64.AppImage
 ```
 
 The AppImage bundles Luma, OpenCV and the face models. GTK4 + Libadwaita +
@@ -118,8 +125,8 @@ Headless mode: `luma --daemon`. Diagnostics: `luma --check`.
 ```bash
 sh packaging/fetch-models.sh   # YuNet + SFace ONNX, SHA-pinned
 python3 -m pytest tests -q
-sh packaging/build-deb.sh 1.0.0
-sh packaging/build-appimage.sh 1.0.0
+sh packaging/build-deb.sh 1.0.1
+sh packaging/build-appimage.sh 1.0.1
 ```
 
 Python 3.10+, GTK4 + Libadwaita, OpenCV (V4L2). MIT licensed; face models

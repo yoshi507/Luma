@@ -5,7 +5,7 @@
 # and explains if they are missing. The .deb is the primary Mint package.
 set -eux
 cd "$(dirname "$0")/.."
-VERSION="${1:-1.0.0}"
+VERSION="${1:-1.0.1}"
 sh packaging/fetch-models.sh
 APPDIR="dist/Luma.AppDir"
 rm -rf "$APPDIR"
