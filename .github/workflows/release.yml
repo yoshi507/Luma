@@ -18,6 +18,16 @@ jobs:
           python-version: "3.12"
       - run: pip install pytest numpy
       - run: python -m pytest tests -q
+      - name: GUI smoke (Xvfb, no camera/backlight)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 python3-opencv xvfb dbus-x11
+          set +e
+          timeout 10 xvfb-run -a dbus-run-session -- /usr/bin/python3 -m luma
+          code=$?
+          set -e
+          echo "exit=$code (124 = stayed running, no crash)"
+          test "$code" = "124"
       - name: Build deb
         run: ./packaging/build-deb.sh "${{ inputs.version }}"
       - name: Build AppImage
