@@ -16,6 +16,18 @@ from .settings import Settings
 
 MANUAL_OVERRIDE_SECONDS = 120.0
 
+# Periodic sampling (v1.0.4): auto brightness must NOT hold the webcam
+# open continuously. Holding V4L2 open blocked the PAM face-verify
+# helper at the lock screen ("camera could not be opened", frames=0)
+# even though recognition matched in the UI test, and the lock-signal
+# release was racy/not always delivered. Instead each sample opens the
+# camera, grabs a few warmup frames so auto-exposure settles, uses the
+# last one, and closes immediately — the device is free for face
+# unlock except for well under a second per update interval, and the
+# helper's retry-open loop covers those brief moments.
+SAMPLE_WARMUP_FRAMES = 4        # discard all but the last
+SAMPLE_MAX_OPEN_SECONDS = 1.0   # hard cap on how long a sample holds it
+
 
 class Controller:
     def __init__(self, settings: Settings):
@@ -33,7 +45,11 @@ class Controller:
         self._lock_paused = False  # screen locked: release webcam for PAM
         self.state = {
             "enabled": False,
+            # camera_active: sensor working (last sample succeeded).
+            # camera_open: device literally open right now — only true
+            # for the brief sampling moment (v1.0.4 periodic capture).
             "camera_active": False,
+            "camera_open": False,
             "camera_error": None,
             "ambient": None,          # 0..100 smoothed
             "ambient_raw": None,
@@ -71,6 +87,7 @@ class Controller:
             elif was and not enabled:
                 self.camera.close()
                 self.state["camera_active"] = False
+                self.state["camera_open"] = False
                 self.state["status"] = "Off"
                 if self.settings.restore_on_disable and self.backlight \
                         and self._pre_auto_brightness is not None:
@@ -89,6 +106,7 @@ class Controller:
             self._camera_paused = True
             self.camera.close()
             self.state["camera_active"] = False
+            self.state["camera_open"] = False
             if self.state["enabled"]:
                 self.state["status"] = "Camera in use by Face Unlock…"
         try:
@@ -98,26 +116,30 @@ class Controller:
                 self._camera_paused = False
                 self._last_sample = 0.0  # resample promptly on resume
 
-    def set_lock_paused(self, locked: bool) -> None:
+    def set_lock_paused(self, locked: bool) -> bool:
         """Screen lock/unlock hook (app subscribes to the screensaver
         DBus signal). While locked, auto brightness must RELEASE the
         webcam: the PAM face-verify helper needs to open it, and the
         controller holding V4L2 open was contending with unlock
         attempts at the screensaver. Resumes sampling on unlock."""
         with self._lock:
+            changed = self._lock_paused != bool(locked)
             self._lock_paused = bool(locked)
             if locked:
                 self.camera.close()
                 self.state["camera_active"] = False
+                self.state["camera_open"] = False
                 if self.state["enabled"]:
                     self.state["status"] = "Screen locked — camera released"
             else:
                 self._last_sample = 0.0  # resample promptly on unlock
+            return changed
 
     def apply_settings(self) -> None:
         """Called after settings change; reopen camera if index changed."""
         if self.camera.index != self.settings.camera_index:
             self.camera.close()
+            self.state["camera_open"] = False
             self.camera = Camera(self.settings.camera_index)
             self.engine.reset()
         self.settings.save()
@@ -196,17 +218,40 @@ class Controller:
                         self.state["status"] = "Could not write brightness (permissions?)"
 
     def _sample(self) -> None:
-        if not self.camera.is_open:
+        """One periodic sample: open -> warmup frames -> close.
+
+        The device is released immediately afterwards (v1.0.4) so the
+        PAM face-verify helper can open the webcam at the lock screen;
+        previously the controller held it open continuously and unlock
+        attempts got frames=0 "camera could not be opened". Preview
+        uses the stored snapshot frame, refreshed each interval.
+        """
+        frame = exposure = gain = None
+        try:
             if not self.camera.open():
-                # Camera missing/disconnected: stop adjusting, preserve
-                # current brightness (spec: hardware fallback).
+                # Camera missing/disconnected/busy: stop adjusting,
+                # preserve current brightness (hardware fallback).
                 self.state["camera_active"] = False
                 self.state["camera_error"] = self.camera.error
                 self.state["status"] = self.camera.error or "No camera"
                 return
-        frame, exposure, gain = self.camera.capture()
-        if frame is None:
+            self.state["camera_open"] = True
+            # Warmup: first frames after open have unsettled
+            # auto-exposure; discard them, keep the last, but never
+            # hold the device longer than SAMPLE_MAX_OPEN_SECONDS.
+            deadline = time.monotonic() + SAMPLE_MAX_OPEN_SECONDS
+            for _ in range(SAMPLE_WARMUP_FRAMES):
+                got, exp, gn = self.camera.capture()
+                if got is None:
+                    break
+                frame, exposure, gain = got, exp, gn
+                if time.monotonic() >= deadline:
+                    break
+        finally:
+            # ALWAYS release, even on error — this is the whole fix.
             self.camera.close()
+            self.state["camera_open"] = False
+        if frame is None:
             self.state["camera_active"] = False
             self.state["camera_error"] = "Camera disconnected — brightness preserved."
             self.state["status"] = self.state["camera_error"]

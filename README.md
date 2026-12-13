@@ -64,6 +64,18 @@ If anything misbehaves: `Ctrl+Alt+F3`, log in with your password, then
 sudo luma-pam-install disable
 ```
 
+**v1.0.4 fix — camera busy at the lock screen:** recognition matched
+in the app (score 0.736) but PAM attempts logged `frames=0 camera
+could not be opened` — auto brightness held the webcam open
+continuously and the screen-lock release signal was racy/not
+delivered. Auto brightness now samples periodically (open → warmup
+frames → close immediately, per update interval) and never holds the
+device between samples; the preview is a per-interval snapshot. The
+PAM helper retries opening for most of its budget, logs *which*
+failure it hit (missing device / permission / busy + holder), and
+camera failures no longer burn the 3-attempt budget. Lock/unlock
+signal events are logged to `face-unlock.log` for diagnosis.
+
 **v1.0.3 fix — "enrolls but never unlocks":** the PAM line was being
 appended at the *end* of `/etc/pam.d/lightdm` /
 `cinnamon-screensaver`. Mint's files don't mention `pam_unix` (it lives
@@ -107,8 +119,8 @@ test login.
 ### Linux Mint / Ubuntu (.deb — recommended)
 
 ```bash
-curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.3/luma_1.0.3_all.deb
-sudo apt install ./luma_1.0.3_all.deb
+curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.4/luma_1.0.4_all.deb
+sudo apt install ./luma_1.0.4_all.deb
 luma --check   # diagnostics: camera, backlight, models
 luma
 ```
@@ -121,9 +133,9 @@ then log back in). Without it, Luma falls back to systemd-logind's
 ### AppImage (other Linux)
 
 ```bash
-curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.3/Luma-1.0.3-x86_64.AppImage
-chmod +x Luma-1.0.3-x86_64.AppImage
-./Luma-1.0.3-x86_64.AppImage
+curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.4/Luma-1.0.4-x86_64.AppImage
+chmod +x Luma-1.0.4-x86_64.AppImage
+./Luma-1.0.4-x86_64.AppImage
 ```
 
 The AppImage bundles Luma, OpenCV and the face models. GTK4 + Libadwaita +
@@ -152,8 +164,8 @@ Headless mode: `luma --daemon`. Diagnostics: `luma --check`.
 ```bash
 sh packaging/fetch-models.sh   # YuNet + SFace ONNX, SHA-pinned
 python3 -m pytest tests -q
-sh packaging/build-deb.sh 1.0.3
-sh packaging/build-appimage.sh 1.0.3
+sh packaging/build-deb.sh 1.0.4
+sh packaging/build-appimage.sh 1.0.4
 ```
 
 Python 3.10+, GTK4 + Libadwaita, OpenCV (V4L2). MIT licensed; face models

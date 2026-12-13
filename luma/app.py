@@ -652,8 +652,13 @@ class LumaWindow(Adw.ApplicationWindow):
         if self.toggle.get_active() != snap["enabled"]:
             self._set_switch(self.toggle, snap["enabled"])
         self.status.set_label(snap["status"])
-        if snap["camera_active"]:
-            self.cam_dot.set_label("● camera on")
+        if snap.get("camera_open"):
+            self.cam_dot.set_label("● camera sampling")
+            self.cam_dot.set_css_classes(["dot-on"])
+        elif snap["camera_active"]:
+            # Periodic capture (v1.0.4): device is released between
+            # samples so face unlock can open it at the lock screen.
+            self.cam_dot.set_label("● camera ready (released between samples)")
             self.cam_dot.set_css_classes(["dot-on"])
         else:
             self.cam_dot.set_label("● camera off")
@@ -725,27 +730,46 @@ class LumaApp(Adw.Application):
         self.minimized = False
 
     def _watch_screen_lock(self):
-        """Release the webcam when the screen locks so the PAM
-        face-verify helper can open it at the screensaver (the
-        controller holding V4L2 open contended with unlock)."""
+        """Belt-and-braces (v1.0.4): pause sampling while locked.
+
+        Periodic capture already releases the webcam between samples,
+        so unlock no longer depends on this signal arriving — on
+        Oliver's Mint it apparently never did (or raced the PAM
+        helper), which is why v1.0.3 still got frames=0. Lock/unlock
+        events are logged to face-unlock.log so we can see whether
+        the signal arrives at all, and via which interface."""
+        from .face import log_event
+
         try:
             bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-        except Exception:
+        except Exception as exc:
+            log_event(None, "app",
+                      f"screen-lock watch unavailable: {exc}")
             return
-        def on_signal(_c, _s, _p, _i, _m, params):
-            try:
-                locked = bool(params.unpack()[0])
-            except Exception:
-                return
-            self.controller.set_lock_paused(locked)
+
+        def make_handler(iface):
+            def on_signal(_c, _s, _p, _i, _m, params):
+                try:
+                    locked = bool(params.unpack()[0])
+                except Exception:
+                    return
+                if self.controller.set_lock_paused(locked):
+                    log_event(None, "app",
+                              f"screen {'locked' if locked else 'unlocked'} "
+                              f"via {iface} ActiveChanged; "
+                              f"sampling {'paused' if locked else 'resumed'}")
+            return on_signal
+
         for iface in ("org.cinnamon.ScreenSaver",
-                      "org.freedesktop.ScreenSaver"):
+                      "org.freedesktop.ScreenSaver",
+                      "org.gnome.ScreenSaver"):
             try:
                 bus.signal_subscribe(None, iface, "ActiveChanged", None,
                                      None, Gio.DBusSignalFlags.NONE,
-                                     on_signal)
-            except Exception:
-                pass
+                                     make_handler(iface))
+            except Exception as exc:
+                log_event(None, "app",
+                          f"screen-lock subscribe failed for {iface}: {exc}")
 
     # -- tray (separate GTK3 process) --------------------------------------
     def _start_tray(self):

@@ -175,6 +175,24 @@ def log_attempt(home: Path | None, source: str, result: dict,
         pass
 
 
+def log_event(home: Path | None, source: str, message: str) -> None:
+    """Append a non-attempt diagnostics line (e.g. screen-lock signal
+    received) to the same log. NEVER raises. v1.0.4: the lock-signal
+    camera release apparently never fired on Oliver's Mint, and there
+    was no trace of it — now lock/unlock events are logged so the next
+    report shows whether the signal arrives at all."""
+    try:
+        path = log_path(home)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a") as fh:
+            fh.write(f"{stamp} source={source} event={message}\n")
+        os.chmod(path, 0o600)
+    except Exception:
+        pass
+
+
 def recent_log(home: Path | None = None, lines: int = 3) -> list[str]:
     try:
         return log_path(home).read_text(errors="replace").splitlines()[-lines:]
@@ -385,7 +403,7 @@ def verify(camera_index: int = 0, home: Path | None = None,
            timeout: float = ATTEMPT_TIMEOUT, require_liveness: bool = True,
            engine: FaceEngine | None = None, capture=None,
            record_attempt: bool = True, run_self_test: bool = False,
-           source: str = "verify") -> dict:
+           source: str = "verify", camera_factory=None) -> dict:
     """One verification attempt. NEVER raises; never grants on error.
 
     Returns {"match", "score" (best seen), "slot", "reason", "frames",
@@ -425,26 +443,35 @@ def verify(camera_index: int = 0, home: Path | None = None,
         max_move = 0.0
         cam = None
         if capture is None:
-            from .camera import Camera
+            from .camera import Camera, describe_camera_failure
 
-            # Camera may be briefly held (auto-brightness releasing on
-            # screen lock, greeter settling): retry opening for up to
-            # half the budget instead of failing on the first busy open.
-            open_deadline = min(deadline, time.monotonic() + timeout / 2)
+            factory = camera_factory or (
+                lambda: Camera(camera_index, width=640, height=480))
+            # Camera may be briefly held (auto-brightness periodic
+            # sample, greeter settling): retry opening for most of the
+            # budget, keeping ~2s to actually capture/recognise if it
+            # frees late (v1.0.4; was half the budget).
+            reserve = min(2.0, timeout / 4)
+            open_deadline = max(time.monotonic(),
+                                deadline - reserve)
             while True:
-                cam = Camera(camera_index, width=640, height=480)
+                cam = factory()
                 if cam.open():
                     break
                 cam.close()
                 cam = None
                 if time.monotonic() >= open_deadline:
                     break
-                time.sleep(0.5)
+                time.sleep(0.25)
             if cam is None:
-                result["reason"] = ("camera could not be opened (busy or "
-                                    "missing — auto brightness holding it?)")
-                if record_attempt:
-                    limiter.record(False)
+                # Say WHICH failure: missing device, permission, or
+                # busy (with holder if visible) — "busy or missing"
+                # sent us guessing. Camera failures do NOT count
+                # toward the 3-attempt limit: no face was ever tried,
+                # and our own auto-brightness contention burning the
+                # budget into cooldown was part of the v1.0.3 failure.
+                result["reason"] = ("camera could not be opened: "
+                                    + describe_camera_failure(camera_index))
                 log_attempt(home, source, result, time.monotonic() - started)
                 return result
             capture = lambda: cam.capture()[0]  # noqa: E731
