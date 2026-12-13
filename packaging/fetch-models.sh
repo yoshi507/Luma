@@ -9,7 +9,7 @@ dl() {
   if [ -f "$file" ] && echo "$sha  $file" | sha256sum -c - >/dev/null 2>&1; then
     echo "$file already present"; return
   fi
-  curl -fL -o "$file" "$url"
+  curl -fL --retry 3 -o "$file" "$url"
   echo "$sha  $file" | sha256sum -c -
 }
 dl https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx \

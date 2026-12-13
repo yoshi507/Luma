@@ -46,7 +46,7 @@ chmod +x "$APPDIR/AppRun"
 if command -v appimagetool >/dev/null 2>&1; then
   ARCH=x86_64 appimagetool "$APPDIR" "dist/Luma-${VERSION}-x86_64.AppImage"
 else
-  curl -fL -o /tmp/appimagetool \
+  curl -fL --retry 3 -o /tmp/appimagetool \
     https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
   chmod +x /tmp/appimagetool
   ARCH=x86_64 /tmp/appimagetool --appimage-extract-and-run \
