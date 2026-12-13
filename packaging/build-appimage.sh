@@ -6,7 +6,7 @@
 set -eux
 cd "$(dirname "$0")/.."
 VERSION="${1:-1.0.0}"
-./packaging/fetch-models.sh
+sh packaging/fetch-models.sh
 APPDIR="dist/Luma.AppDir"
 rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/lib" "$APPDIR/usr/share/luma/models" \

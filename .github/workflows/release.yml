@@ -29,9 +29,9 @@ jobs:
           echo "exit=$code (124 = stayed running, no crash)"
           test "$code" = "124"
       - name: Build deb
-        run: ./packaging/build-deb.sh "${{ inputs.version }}"
+        run: sh packaging/build-deb.sh "${{ inputs.version }}"
       - name: Build AppImage
-        run: ./packaging/build-appimage.sh "${{ inputs.version }}"
+        run: sh packaging/build-appimage.sh "${{ inputs.version }}"
       - name: Checksums
         run: cd dist && sha256sum *.deb *.AppImage > SHA256SUMS && cat SHA256SUMS
       - name: Publish release

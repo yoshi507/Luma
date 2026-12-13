@@ -116,10 +116,10 @@ Headless mode: `luma --daemon`. Diagnostics: `luma --check`.
 ## Development
 
 ```bash
-./packaging/fetch-models.sh   # YuNet + SFace ONNX, SHA-pinned
+sh packaging/fetch-models.sh   # YuNet + SFace ONNX, SHA-pinned
 python3 -m pytest tests -q
-./packaging/build-deb.sh 1.0.0
-./packaging/build-appimage.sh 1.0.0
+sh packaging/build-deb.sh 1.0.0
+sh packaging/build-appimage.sh 1.0.0
 ```
 
 Python 3.10+, GTK4 + Libadwaita, OpenCV (V4L2). MIT licensed; face models

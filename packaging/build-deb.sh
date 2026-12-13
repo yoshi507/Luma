@@ -2,7 +2,7 @@
 set -eux
 cd "$(dirname "$0")/.."
 VERSION="${1:-1.0.0}"
-./packaging/fetch-models.sh
+sh packaging/fetch-models.sh
 ROOT="dist/deb-root"
 rm -rf "$ROOT" dist/*.deb
 mkdir -p "$ROOT/DEBIAN" "$ROOT/usr/lib/luma" "$ROOT/usr/bin" \
