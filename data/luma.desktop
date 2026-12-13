@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Luma
+Comment=Webcam-powered auto brightness
+Exec=luma
+Icon=luma
+Terminal=false
+Categories=Settings;HardwareSettings;Utility;
+Keywords=brightness;ambient;webcam;backlight;face unlock;
+StartupWMClass=io.github.yoshi507.Luma

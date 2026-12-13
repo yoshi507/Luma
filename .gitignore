@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+models/*.onnx
+dist/
+*.AppImage
+*.deb
+.pytest_cache/

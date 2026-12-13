@@ -1,0 +1,5 @@
+Face models (downloaded at packaging time, not committed to git):
+  face_detection_yunet_2023mar.onnx and
+  face_recognition_sface_2021dec_int8.onnx from OpenCV Zoo
+  (https://github.com/opencv/opencv_zoo), Apache License 2.0.
+  SHA-256 pinned in packaging/fetch-models.sh.

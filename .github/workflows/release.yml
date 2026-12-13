@@ -1,0 +1,37 @@
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version (without v)
+        required: true
+        default: "1.0.0"
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pytest numpy
+      - run: python -m pytest tests -q
+      - name: Build deb
+        run: ./packaging/build-deb.sh "${{ inputs.version }}"
+      - name: Build AppImage
+        run: ./packaging/build-appimage.sh "${{ inputs.version }}"
+      - name: Checksums
+        run: cd dist && sha256sum *.deb *.AppImage > SHA256SUMS && cat SHA256SUMS
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${{ inputs.version }}" dist/*.deb dist/*.AppImage dist/SHA256SUMS \
+            --title "Luma v${{ inputs.version }}" \
+            --notes "Webcam-powered auto brightness for Linux Mint, with optional face unlock (max 3 attempts, then password/PIN; off by default).
+
+          Install (Mint/Ubuntu): download the .deb and run sudo apt install ./luma_${{ inputs.version }}_all.deb
+          AppImage for other Linux (needs distro GTK4/Libadwaita/PyGObject)." \
+            || gh release upload "v${{ inputs.version }}" dist/*.deb dist/*.AppImage dist/SHA256SUMS --clobber
