@@ -3,7 +3,7 @@
 # GTK4/Libadwaita/PyGObject come from the host (they are tied to the
 # system Python/GTK stack and cannot be reliably bundled); AppRun checks
 # and explains if they are missing. The .deb is the primary Mint package.
-set -eu
+set -eux
 cd "$(dirname "$0")/.."
 VERSION="${1:-1.0.0}"
 ./packaging/fetch-models.sh

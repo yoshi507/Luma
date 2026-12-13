@@ -1,5 +1,5 @@
 #!/bin/sh
-set -eu
+set -eux
 cd "$(dirname "$0")/.."
 VERSION="${1:-1.0.0}"
 ./packaging/fetch-models.sh

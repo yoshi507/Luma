@@ -1,7 +1,7 @@
 #!/bin/sh
 # Download YuNet + SFace (int8) face models from OpenCV Zoo (Apache-2.0),
 # SHA-256 pinned. Models are not committed to git.
-set -eu
+set -eux
 cd "$(dirname "$0")/.."
 mkdir -p models
 dl() {
