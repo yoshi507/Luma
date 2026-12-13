@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eux
 cd "$(dirname "$0")/.."
-VERSION="${1:-1.0.2}"
+VERSION="${1:-1.0.3}"
 sh packaging/fetch-models.sh
 ROOT="dist/deb-root"
 rm -rf "$ROOT" dist/*.deb
@@ -52,8 +52,15 @@ EOC
 cat > "$ROOT/DEBIAN/postinst" <<'EOS'
 #!/bin/sh
 set -e
-# Apply backlight udev rule to existing devices; do NOT touch PAM.
+# Apply backlight udev rule to existing devices.
 udevadm control --reload-rules 2>/dev/null || true
+# v1.0.3: repair the misplaced PAM line for users who ALREADY opted
+# into face unlock (marker present). v1.0.0-1.0.2 appended it after
+# password auth, where it could never unlock. Never enables PAM for
+# anyone who has not already enabled it; never fails the install.
+if grep -qs "luma-face-unlock" /etc/pam.d/cinnamon-screensaver /etc/pam.d/lightdm 2>/dev/null; then
+  /usr/bin/luma-pam-install enable >/dev/null 2>&1 || true
+fi
 udevadm trigger --subsystem-match=backlight 2>/dev/null || true
 gtk-update-icon-cache -q /usr/share/icons/hicolor 2>/dev/null || true
 exit 0

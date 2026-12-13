@@ -14,14 +14,21 @@ Safety design (Oliver was burned by Howdy spamming login):
     This raises the bar against a held-up photo but is NOT strong
     anti-spoofing — keep a strong password (see README).
 
+Diagnostics: every attempt (PAM, screensaver, UI test) appends one
+line to ~/.local/state/luma/face-unlock.log with outcome, best score
+vs threshold, frames/faces seen and duration — failures used to be
+invisible (syslog only, and the v1.0.2 PAM line was misplaced after
+password auth so it never even got a chance; see pam_install).
+
 Recognition: OpenCV YuNet detector + SFace recognizer (fp32 ONNX —
 the int8 SFace model uses QLinearConv/com.microsoft ops that distro
 OpenCV 4.6 DNN cannot run: getLayerData id=-1, seen on Mint/noble;
 YuNet 2023mar likewise needs OpenCV >=4.8, so the detector is the
 2022mar model that OpenCV 4.6's FaceDetectorYN was built for),
 Apache-2.0 via OpenCV Zoo), cosine similarity, threshold 0.363
-(the SFace authors' recommended operating point; we use 0.40 to be
-a bit stricter for unlock).
+(the SFace authors' recommended operating point; v1.0.3 uses 0.36 —
+0.40 was too strict for a 2010-era laptop webcam in login-screen
+lighting, genuine scores landed under it).
 """
 from __future__ import annotations
 
@@ -36,8 +43,9 @@ from .settings import config_dir
 MAX_ATTEMPTS = 3
 ATTEMPT_WINDOW = 120.0     # seconds
 COOLDOWN = 300.0           # seconds after 3 failed attempts
-ATTEMPT_TIMEOUT = 6.0      # hard per-attempt deadline
-MATCH_THRESHOLD = 0.40     # cosine similarity
+ATTEMPT_TIMEOUT = 8.0      # capture-loop deadline (engine import/load
+                           # happens before it; alarm backstop is wider)
+MATCH_THRESHOLD = 0.36     # cosine similarity (SFace authors: 0.363)
 DETECT_THRESHOLD = 0.6     # YuNet score; 0.9 was far too strict for old
                            # laptop webcams (enrollment found no face)
 
@@ -124,6 +132,56 @@ def enrolled_slots(home: Path | None = None) -> list[str]:
     return sorted(load_enrollment(home).get("slots", {}).keys())
 
 
+def clear_attempts(home: Path | None = None) -> None:
+    """Reset the attempt limiter/cooldown (UI button). The misplaced
+    v1.0.2 PAM line burned attempts after password logins, so users
+    upgrading may be sitting in cooldown through no fault of theirs."""
+    (face_dir(home) / "attempts.json").unlink(missing_ok=True)
+
+
+# -- diagnostics log ---------------------------------------------------------
+def log_path(home: Path | None = None) -> Path:
+    if home is not None:
+        return Path(home) / ".local" / "state" / "luma" / "face-unlock.log"
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(base) / "luma" / "face-unlock.log"
+
+
+def log_attempt(home: Path | None, source: str, result: dict,
+                duration: float | None = None) -> None:
+    """Append one diagnostics line; NEVER raises (auth path)."""
+    try:
+        path = log_path(home)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        dur = f" duration={duration:.1f}s" if duration is not None else ""
+        line = (f"{stamp} source={source} match={result.get('match')} "
+                f"score={result.get('score')} threshold={MATCH_THRESHOLD} "
+                f"slot={result.get('slot')} frames={result.get('frames')} "
+                f"faces={result.get('faces')}{dur} "
+                f"reason={result.get('reason')}\n")
+        # Rotate crudely: keep the tail once the log passes ~256 KB.
+        try:
+            if path.exists() and path.stat().st_size > 256_000:
+                tail = path.read_text(errors="replace")[-64_000:]
+                path.write_text(tail)
+        except Exception:
+            pass
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a") as fh:
+            fh.write(line)
+        os.chmod(path, 0o600)
+    except Exception:
+        pass
+
+
+def recent_log(home: Path | None = None, lines: int = 3) -> list[str]:
+    try:
+        return log_path(home).read_text(errors="replace").splitlines()[-lines:]
+    except Exception:
+        return []
+
+
 # -- attempt limiter ---------------------------------------------------------
 class AttemptLimiter:
     """Max MAX_ATTEMPTS attempts per window, then cooldown. Persisted so
@@ -143,7 +201,8 @@ class AttemptLimiter:
         data = self._load()
         now = self.now()
         if now < data.get("cooldown_until", 0):
-            return False, "cooldown"
+            remaining = int(data["cooldown_until"] - now)
+            return False, f"cooldown ({remaining}s left after 3 failed attempts)"
         recent = [t for t in data.get("attempts", []) if now - t < ATTEMPT_WINDOW]
         if len(recent) >= MAX_ATTEMPTS:
             return False, "attempt limit reached"
@@ -325,25 +384,36 @@ def _movement(face_a: list, face_b: list) -> float:
 def verify(camera_index: int = 0, home: Path | None = None,
            timeout: float = ATTEMPT_TIMEOUT, require_liveness: bool = True,
            engine: FaceEngine | None = None, capture=None,
-           record_attempt: bool = True, run_self_test: bool = False) -> dict:
+           record_attempt: bool = True, run_self_test: bool = False,
+           source: str = "verify") -> dict:
     """One verification attempt. NEVER raises; never grants on error.
 
-    Returns {"match": bool, "score": float, "slot": str|None, "reason": str}
-    `capture` is injectable for tests: callable() -> frame|None.
+    Returns {"match", "score" (best seen), "slot", "reason", "frames",
+    "faces", "threshold"}. `capture` is injectable for tests.
+    Every attempt is logged to ~/.local/state/luma/face-unlock.log.
+    The UI Test button calls this exact path (record_attempt=False) so
+    a MATCH there means the PAM helper would match too.
     """
-    result = {"match": False, "score": 0.0, "slot": None, "reason": "no match"}
+    started = time.monotonic()
+    result = {"match": False, "score": 0.0, "slot": None, "reason": "no match",
+              "frames": 0, "faces": 0, "threshold": MATCH_THRESHOLD}
     limiter = AttemptLimiter(home)
     allowed, why = limiter.check() if record_attempt else (True, "test mode")
     if not allowed:
         result["reason"] = why
+        log_attempt(home, source, result, time.monotonic() - started)
         return result
     try:
-        if not enrolled_slots(home):
-            result["reason"] = "not enrolled"
+        slots = enrolled_slots(home)
+        if not slots:
+            result["reason"] = (f"not enrolled (looked in "
+                                f"{face_dir(home) / 'enrollment.json'})")
+            log_attempt(home, source, result, time.monotonic() - started)
             return result
         if engine is None:
             if not models_available():
-                result["reason"] = "models missing"
+                result["reason"] = f"models missing in {model_dir()}"
+                log_attempt(home, source, result, time.monotonic() - started)
                 return result
             engine = FaceEngine()
         if run_self_test:
@@ -351,32 +421,57 @@ def verify(camera_index: int = 0, home: Path | None = None,
 
         deadline = time.monotonic() + timeout
         first_face = None
+        best_score = -1.0
+        max_move = 0.0
         cam = None
         if capture is None:
             from .camera import Camera
 
-            cam = Camera(camera_index, width=640, height=480)
-            if not cam.open():
-                result["reason"] = cam.error or "camera unavailable"
+            # Camera may be briefly held (auto-brightness releasing on
+            # screen lock, greeter settling): retry opening for up to
+            # half the budget instead of failing on the first busy open.
+            open_deadline = min(deadline, time.monotonic() + timeout / 2)
+            while True:
+                cam = Camera(camera_index, width=640, height=480)
+                if cam.open():
+                    break
+                cam.close()
+                cam = None
+                if time.monotonic() >= open_deadline:
+                    break
+                time.sleep(0.5)
+            if cam is None:
+                result["reason"] = ("camera could not be opened (busy or "
+                                    "missing — auto brightness holding it?)")
                 if record_attempt:
                     limiter.record(False)
+                log_attempt(home, source, result, time.monotonic() - started)
                 return result
             capture = lambda: cam.capture()[0]  # noqa: E731
         try:
+            empty_reads = 0
             while time.monotonic() < deadline:
                 frame = capture()
                 if frame is None:
+                    empty_reads += 1
                     result["reason"] = "camera read failed"
-                    break
-                embedding, face = engine.embed(frame)
-                if embedding is None:
+                    if empty_reads >= 20:
+                        break
                     time.sleep(0.1)
                     continue
+                empty_reads = 0
+                result["frames"] += 1
+                embedding, face = engine.embed(frame)
+                if embedding is None:
+                    time.sleep(0.05)
+                    continue
+                result["faces"] += 1
                 slot, score = best_match(embedding, home)
-                result.update(score=round(score, 3), slot=slot)
+                if score > best_score:
+                    best_score = score
+                    result.update(score=round(score, 3), slot=slot)
                 if score < MATCH_THRESHOLD:
-                    result["reason"] = "face not recognised"
-                    time.sleep(0.1)
+                    time.sleep(0.05)
                     continue
                 if require_liveness:
                     if first_face is None:
@@ -384,9 +479,9 @@ def verify(camera_index: int = 0, home: Path | None = None,
                         time.sleep(0.4)
                         continue
                     move = _movement(first_face, face)
+                    max_move = max(max_move, move)
                     if move < 0.002:
-                        result["reason"] = "liveness: no movement (photo?)"
-                        time.sleep(0.2)
+                        time.sleep(0.15)
                         continue
                     if move > 0.25:
                         first_face = face  # too jumpy; restart liveness
@@ -395,14 +490,27 @@ def verify(camera_index: int = 0, home: Path | None = None,
                 result["reason"] = "match"
                 break
             else:
-                if result["reason"] == "no match":
+                # Deadline hit: say precisely which stage failed.
+                if result["faces"] == 0:
+                    result["reason"] = (
+                        f"no face seen in {result['frames']} frames "
+                        f"(dark, too far, or camera covered?)")
+                elif best_score < MATCH_THRESHOLD:
+                    result["reason"] = (
+                        f"face not recognised: best score "
+                        f"{best_score:.3f} < threshold {MATCH_THRESHOLD}")
+                elif require_liveness:
+                    result["reason"] = (
+                        f"liveness: score ok but max movement "
+                        f"{max_move:.4f} too small (photo? move slightly)")
+                else:
                     result["reason"] = "timeout"
         finally:
             if cam is not None:
                 cam.close()
     except Exception as exc:  # fail through to password, never grant
-        result = {"match": False, "score": 0.0, "slot": None,
-                  "reason": f"error: {exc}"}
+        result = {**result, "match": False, "reason": f"error: {exc}"}
     if record_attempt:
         limiter.record(result["match"])
+    log_attempt(home, source, result, time.monotonic() - started)
     return result

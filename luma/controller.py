@@ -30,6 +30,7 @@ class Controller:
         self._last_set: float | None = None
         self._override_until = 0.0
         self._camera_paused = False
+        self._lock_paused = False  # screen locked: release webcam for PAM
         self.state = {
             "enabled": False,
             "camera_active": False,
@@ -97,6 +98,22 @@ class Controller:
                 self._camera_paused = False
                 self._last_sample = 0.0  # resample promptly on resume
 
+    def set_lock_paused(self, locked: bool) -> None:
+        """Screen lock/unlock hook (app subscribes to the screensaver
+        DBus signal). While locked, auto brightness must RELEASE the
+        webcam: the PAM face-verify helper needs to open it, and the
+        controller holding V4L2 open was contending with unlock
+        attempts at the screensaver. Resumes sampling on unlock."""
+        with self._lock:
+            self._lock_paused = bool(locked)
+            if locked:
+                self.camera.close()
+                self.state["camera_active"] = False
+                if self.state["enabled"]:
+                    self.state["status"] = "Screen locked — camera released"
+            else:
+                self._last_sample = 0.0  # resample promptly on unlock
+
     def apply_settings(self) -> None:
         """Called after settings change; reopen camera if index changed."""
         if self.camera.index != self.settings.camera_index:
@@ -139,8 +156,8 @@ class Controller:
             self.state["current_brightness"] = current
             if not enabled:
                 return
-            if self._camera_paused:
-                return  # face enrollment/test owns the webcam right now
+            if self._camera_paused or self._lock_paused:
+                return  # enrollment/test or PAM unlock owns the webcam
             if self.backlight is None:
                 self.backlight = bl.detect_backlight()
                 self.state["backlight_name"] = \

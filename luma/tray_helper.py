@@ -79,6 +79,20 @@ def main() -> int:
 
     threading.Thread(target=reader, daemon=True).start()
     print(json.dumps({"action": "ready"}), flush=True)
+    # At login the Cinnamon StatusNotifier watcher may not be up yet
+    # when we first register, and the icon then appears late (or not
+    # until something pokes it). Re-assert ACTIVE a few times over
+    # the first seconds so registration lands as soon as the panel
+    # is listening (v1.0.3 tray-delay fix).
+    reasserts = [0]
+    def reassert():
+        reasserts[0] += 1
+        try:
+            indicator.set_status(AppIndicator.IndicatorStatus.ACTIVE)
+        except Exception:
+            pass
+        return reasserts[0] < 6
+    GLib.timeout_add_seconds(1, reassert)
     Gtk.main()
     return 0
 

@@ -27,6 +27,8 @@ def set_autostart(enabled: bool) -> None:
             "[Desktop Entry]\nType=Application\nName=Luma\n"
             "Comment=Webcam-powered auto brightness\n"
             f"Exec={_exec_line()}\nIcon=luma\nTerminal=false\n"
+            # No X-GNOME-Autostart-Delay: the tray must appear at
+            # login immediately, not seconds later (v1.0.3).
             "X-GNOME-Autostart-enabled=true\n")
     else:
         path.unlink(missing_ok=True)

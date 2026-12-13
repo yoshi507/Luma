@@ -1,15 +1,38 @@
-"""Opt-in PAM integration for Face Unlock. NEVER runs on package install.
+"""Opt-in PAM integration for Face Unlock. NEVER runs on package install
+for users who have not opted in. (The .deb postinst re-runs `enable`
+ONLY if the marker is already present, to repair the v1.0.0-1.0.2
+placement bug described below for users who already enabled it.)
 
 Enabling inserts ONE line into the Cinnamon screensaver and LightDM PAM
-services, before pam_unix, marked with a comment so it can be removed
-cleanly:
+services, marked with a comment so it can be removed cleanly:
 
   auth sufficient pam_exec.so seteuid quiet /usr/bin/luma-face-verify # luma-face-unlock
+
+PLACEMENT IS EVERYTHING (v1.0.3 fix): the line must come BEFORE the
+password stack. On Mint/Ubuntu neither lightdm nor cinnamon-screensaver
+mentions pam_unix directly — they `@include common-auth`, and
+common-auth is where pam_unix lives:
+
+    auth [success=1 default=ignore] pam_unix.so nullok
+    auth requisite pam_deny.so
+    auth required pam_permit.so
+
+v1.0.0-1.0.2 searched the service file for "pam_unix", found nothing,
+and appended the face line at the END of the file — after common-auth,
+after account/session includes. In that position it could NEVER unlock:
+a correct password had already succeeded before it ran, and a wrong
+password hit pam_deny (requisite) and terminated the stack before
+reaching it. All it did was run pointlessly after password logins,
+recording failed face attempts and burning the 3-attempt budget into
+cooldown. `enable` now inserts before `@include common-auth` (or
+before a direct pam_unix line, whichever comes first) and MOVES an
+existing misplaced line to the correct position.
 
 'sufficient' + helper design means: face match -> logged in; anything
 else (no match, error, timeout, attempt limit) -> PAM simply continues
 to the normal password/PIN prompt. Password auth is never removed or
-blocked. Backups are kept next to each file as <file>.luma-backup.
+blocked. Backups are kept next to each file as <file>.luma-backup
+(first backup wins — it is the pre-Luma original).
 
 Recovery if anything goes wrong: Ctrl+Alt+F3, log in with your password,
 then:  sudo luma-pam-install disable
@@ -32,23 +55,90 @@ def _targets(pam_dir: Path) -> list[Path]:
     return [pam_dir / s for s in SERVICES if (pam_dir / s).exists()]
 
 
+def _is_password_auth_line(line: str) -> bool:
+    """True for the line that brings password auth into the stack:
+    `@include common-auth`, `auth include common-auth`, or a direct
+    `auth ... pam_unix` line."""
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return False
+    if stripped.startswith("@include"):
+        return "common-auth" in stripped
+    parts = stripped.split()
+    if parts and parts[0] == "auth":
+        if "common-auth" in stripped:
+            return True
+        if "pam_unix" in stripped:
+            return True
+    return False
+
+
+def insertion_index(lines: list[str]) -> int:
+    """Where the face line belongs: immediately before password auth.
+
+    Falls back to after leading auth pam_env/pam_nologin lines (never
+    appends at end-of-file — that was the v1.0.2 bug)."""
+    for i, ln in enumerate(lines):
+        if _is_password_auth_line(ln):
+            return i
+    idx = 0
+    for i, ln in enumerate(lines):
+        parts = ln.strip().split()
+        if parts and parts[0] == "auth" and any(
+                m in ln for m in ("pam_env", "pam_nologin")):
+            idx = i + 1
+    if idx:
+        return idx
+    for i, ln in enumerate(lines):
+        parts = ln.strip().split()
+        if parts and parts[0] == "auth":
+            return i
+    return 0
+
+
+def placement_ok(lines: list[str]) -> bool:
+    """True if the marker line exists AND sits before password auth."""
+    marker_at = next((i for i, ln in enumerate(lines) if MARKER in ln), None)
+    if marker_at is None:
+        return False
+    password_at = next(
+        (i for i, ln in enumerate(lines) if _is_password_auth_line(ln)), None)
+    return password_at is None or marker_at < password_at
+
+
+def _backup_once(path: Path) -> None:
+    backup = Path(f"{path}.luma-backup")
+    if not backup.exists():
+        shutil.copy2(path, backup)
+
+
 def enable(pam_dir: Path = PAM_DIR, dry_run: bool = False) -> list[str]:
     actions = []
     for path in _targets(pam_dir):
-        text = path.read_text()
-        if MARKER in text:
-            actions.append(f"{path}: already enabled")
+        lines = path.read_text().splitlines()
+        if any(MARKER in ln for ln in lines):
+            if placement_ok(lines):
+                actions.append(f"{path}: already enabled (correct position)")
+                continue
+            # v1.0.0-1.0.2 misplaced line: remove and re-insert before
+            # password auth. This is the "enrolls but never unlocks" fix.
+            lines = [ln for ln in lines if MARKER not in ln]
+            at = insertion_index(lines)
+            new = lines[:at] + [LINE] + lines[at:]
+            actions.append(
+                f"{path}: moved face-unlock line before password auth "
+                f"(it was after it and could never unlock; "
+                f"backup: {path}.luma-backup)")
+            if not dry_run:
+                _backup_once(path)
+                path.write_text("\n".join(new) + "\n")
             continue
-        lines = text.splitlines()
-        insert_at = next(
-            (i for i, ln in enumerate(lines)
-             if ln.strip().startswith("auth") and "pam_unix" in ln),
-            len(lines))
-        new = lines[:insert_at] + [LINE] + lines[insert_at:]
-        actions.append(f"{path}: insert face-unlock line before pam_unix "
+        at = insertion_index(lines)
+        new = lines[:at] + [LINE] + lines[at:]
+        actions.append(f"{path}: insert face-unlock line before password auth "
                        f"(backup: {path}.luma-backup)")
         if not dry_run:
-            shutil.copy2(path, f"{path}.luma-backup")
+            _backup_once(path)
             path.write_text("\n".join(new) + "\n")
     if not actions:
         actions.append("No supported PAM services found "
@@ -82,6 +172,19 @@ def is_enabled(pam_dir: Path = PAM_DIR) -> bool:
     return False
 
 
+def misplaced(pam_dir: Path = PAM_DIR) -> bool:
+    """True if the marker exists somewhere but after password auth
+    (the v1.0.0-1.0.2 bug) — enabled on paper, can never unlock."""
+    for path in _targets(pam_dir):
+        try:
+            lines = path.read_text().splitlines()
+        except OSError:
+            continue
+        if any(MARKER in ln for ln in lines) and not placement_ok(lines):
+            return True
+    return False
+
+
 def status(pam_dir: Path = PAM_DIR) -> list[str]:
     out = []
     for svc in SERVICES:
@@ -89,7 +192,15 @@ def status(pam_dir: Path = PAM_DIR) -> list[str]:
         if not path.exists():
             out.append(f"{svc}: not present")
         else:
-            out.append(f"{svc}: {'enabled' if MARKER in path.read_text() else 'disabled'}")
+            lines = path.read_text().splitlines()
+            if not any(MARKER in ln for ln in lines):
+                state = "disabled"
+            elif placement_ok(lines):
+                state = "enabled (before password auth)"
+            else:
+                state = ("enabled but MISPLACED after password auth — "
+                         "can never unlock; run: sudo luma-pam-install enable")
+            out.append(f"{svc}: {state}")
     return out
 
 

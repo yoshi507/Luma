@@ -44,11 +44,12 @@ Designed specifically to not repeat the Howdy login-spam disaster:
 - **Fail-through, never fail-open**: no camera, no model, any error, or a
   timeout → normal password prompt, immediately. Password auth is never
   removed or blocked, so you cannot be locked out.
-- **Strict timeout** per attempt (6s, plus a hard alarm backstop).
+- **Strict timeout** per attempt (8s capture loop, 15s hard alarm
+  backstop including OpenCV import on slow hardware).
 - **Opt-in only**: installing Luma changes no PAM config. Enabling asks
   for your admin password, backs up `/etc/pam.d/cinnamon-screensaver`
   and `/etc/pam.d/lightdm` (`.luma-backup`), and inserts one marked
-  `sufficient` line before `pam_unix`.
+  `sufficient` line **before password auth** (`@include common-auth`).
 - **Local only**: enrollment stores face *embeddings* (not photos) in
   `~/.config/luma/face/` (0700 dir, 0600 files). Deletable in the UI.
 - Basic movement liveness check. **Honest security note:** a good photo
@@ -62,6 +63,24 @@ If anything misbehaves: `Ctrl+Alt+F3`, log in with your password, then
 ```bash
 sudo luma-pam-install disable
 ```
+
+**v1.0.3 fix — "enrolls but never unlocks":** the PAM line was being
+appended at the *end* of `/etc/pam.d/lightdm` /
+`cinnamon-screensaver`. Mint's files don't mention `pam_unix` (it lives
+in `common-auth`, which they `@include`), so the old installer searched
+for `pam_unix`, found nothing, and appended after password auth — where
+a correct password had already succeeded and a wrong one hit
+`pam_deny` before ever reaching face verify. It could never unlock.
+v1.0.3 inserts before `@include common-auth`, the .deb postinst repairs
+the line in place for anyone who already enabled it, auto brightness
+releases the webcam when the screen locks (so the PAM helper can open
+it at the screensaver), the match threshold is the SFace authors'
+0.36 (was 0.40, too strict for old webcams), and every attempt is
+logged with score/reason to `~/.local/state/luma/face-unlock.log`
+(`tail -20 ~/.local/state/luma/face-unlock.log`) and shown in the app.
+Tray icon also appears immediately at login now (tray starts before
+the window/controller, no autostart delay, re-registers with the
+panel while it settles).
 
 **v1.0.2 fix:** face enrollment failed on Mint/noble with an OpenCV
 `getLayerData` error — the int8 SFace model uses quantized ops that
@@ -88,8 +107,8 @@ test login.
 ### Linux Mint / Ubuntu (.deb — recommended)
 
 ```bash
-curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.2/luma_1.0.2_all.deb
-sudo apt install ./luma_1.0.2_all.deb
+curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.3/luma_1.0.3_all.deb
+sudo apt install ./luma_1.0.3_all.deb
 luma --check   # diagnostics: camera, backlight, models
 luma
 ```
@@ -102,9 +121,9 @@ then log back in). Without it, Luma falls back to systemd-logind's
 ### AppImage (other Linux)
 
 ```bash
-curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.2/Luma-1.0.2-x86_64.AppImage
-chmod +x Luma-1.0.2-x86_64.AppImage
-./Luma-1.0.2-x86_64.AppImage
+curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.3/Luma-1.0.3-x86_64.AppImage
+chmod +x Luma-1.0.3-x86_64.AppImage
+./Luma-1.0.3-x86_64.AppImage
 ```
 
 The AppImage bundles Luma, OpenCV and the face models. GTK4 + Libadwaita +
@@ -133,8 +152,8 @@ Headless mode: `luma --daemon`. Diagnostics: `luma --check`.
 ```bash
 sh packaging/fetch-models.sh   # YuNet + SFace ONNX, SHA-pinned
 python3 -m pytest tests -q
-sh packaging/build-deb.sh 1.0.2
-sh packaging/build-appimage.sh 1.0.2
+sh packaging/build-deb.sh 1.0.3
+sh packaging/build-appimage.sh 1.0.3
 ```
 
 Python 3.10+, GTK4 + Libadwaita, OpenCV (V4L2). MIT licensed; face models

@@ -16,7 +16,7 @@ def test_attempt_limiter_max3_then_cooldown(tmp_path):
         assert ok
         lim.record(False)
     ok, why = lim.check()
-    assert not ok and why in ("attempt limit reached", "cooldown")
+    assert not ok and ("attempt limit" in why or "cooldown" in why)
     clock[0] += face.COOLDOWN + 1
     ok, _ = lim.check()
     assert ok
@@ -72,7 +72,7 @@ def test_verify_match_and_no_match(tmp_path):
 def test_verify_fail_through_never_grants(tmp_path):
     # Not enrolled
     r = face.verify(home=tmp_path, engine=FakeEngine([1.0]), capture=lambda: object())
-    assert not r["match"] and r["reason"] == "not enrolled"
+    assert not r["match"] and r["reason"].startswith("not enrolled")
     # Camera dead
     face.save_embedding("glasses", [1.0, 0.0], home=tmp_path)
     r = face.verify(home=tmp_path, engine=FakeEngine([1.0, 0.0]),
@@ -93,7 +93,7 @@ def test_verify_attempt_limit_blocks(tmp_path):
         lim.record(False)
     r = face.verify(home=tmp_path, engine=FakeEngine([1.0, 0.0]),
                     capture=lambda: object())
-    assert not r["match"] and r["reason"] in ("cooldown", "attempt limit reached")
+    assert not r["match"] and ("cooldown" in r["reason"] or "attempt limit" in r["reason"])
 
 
 def test_pam_enable_disable_roundtrip(tmp_path):
@@ -254,3 +254,152 @@ def test_detector_file_matches_opencv_era():
     assert face.detector_file("4.8.1") == "face_detection_yunet_2023mar.onnx"
     assert face.detector_file("5.1.0") == "face_detection_yunet_2023mar.onnx"
     assert face.detector_file("weird") == "face_detection_yunet_2022mar.onnx"
+
+
+# -- v1.0.3: PAM placement (the "enrolls but never unlocks" bug) -------------
+MINT_LIGHTDM = """#%PAM-1.0
+auth\trequisite\t\t\tpam_nologin.so
+auth\trequired\t\t\tpam_env.so readenv=1
+auth\trequired\t\t\tpam_env.so readenv=1 envfile=/etc/default/locale
+auth\tsufficient\t\t\tpam_succeed_if.so user ingroup nopasswdlogin
+@include common-auth
+auth\trequired\t\t\tpam_permit.so
+auth\toptional\t\t\tpam_cap.so
+account\trequired\t\t\tpam_unix.so
+@include common-account
+password\t@include common-password
+session\trequired\t\t\tpam_limits.so
+@include common-session
+"""
+MINT_SCREENSAVER = """#%PAM-1.0
+auth\trequired\t\t\tpam_env.so
+@include common-auth
+auth\trequired\t\t\tpam_permit.so
+@include common-account
+@include common-session
+"""
+
+
+def test_pam_inserted_before_common_auth_on_mint_layout(tmp_path):
+    # Regression: Mint service files have no pam_unix (it's in
+    # common-auth); v1.0.2 appended the line at EOF, after password
+    # auth, where it could never unlock.
+    pam = tmp_path / "pam.d"
+    pam.mkdir()
+    (pam / "lightdm").write_text(MINT_LIGHTDM)
+    (pam / "cinnamon-screensaver").write_text(MINT_SCREENSAVER)
+    pam_install.enable(pam)
+    for svc in ("lightdm", "cinnamon-screensaver"):
+        lines = (pam / svc).read_text().splitlines()
+        assert pam_install.placement_ok(lines)
+        marker = next(i for i, ln in enumerate(lines)
+                      if pam_install.MARKER in ln)
+        include = next(i for i, ln in enumerate(lines)
+                       if "common-auth" in ln)
+        assert marker < include
+    assert pam_install.misplaced(pam) is False
+    # Idempotent, single line.
+    pam_install.enable(pam)
+    assert (pam / "lightdm").read_text().count(pam_install.MARKER) == 1
+
+
+def test_pam_misplaced_line_is_moved_and_backup_preserved(tmp_path):
+    pam = tmp_path / "pam.d"
+    pam.mkdir()
+    # Exactly what v1.0.2 produced: marker appended at end of file.
+    (pam / "lightdm").write_text(MINT_LIGHTDM + pam_install.LINE + "\n")
+    (pam / "cinnamon-screensaver").write_text(MINT_SCREENSAVER)
+    (pam / "lightdm.luma-backup").write_text("ORIGINAL PRE-LUMA\n")
+    assert pam_install.misplaced(pam) is True
+    assert "MISPLACED" in pam_install.status(pam)[1]
+    actions = pam_install.enable(pam)
+    assert any("moved face-unlock line" in a for a in actions)
+    lines = (pam / "lightdm").read_text().splitlines()
+    assert pam_install.placement_ok(lines)
+    assert (pam / "lightdm").read_text().count(pam_install.MARKER) == 1
+    # First (pre-Luma) backup must not be overwritten by the repair.
+    assert (pam / "lightdm.luma-backup").read_text() == "ORIGINAL PRE-LUMA\n"
+    assert pam_install.misplaced(pam) is False
+
+
+def test_verify_logs_attempt_with_score_and_reason(tmp_path):
+    face.save_embedding("glasses", [1.0, 0.0], home=tmp_path)
+    r = face.verify(home=tmp_path, engine=FakeEngine([0.0, 1.0]),
+                    capture=lambda: object(), timeout=0.6, source="pam")
+    assert not r["match"]
+    assert "best score" in r["reason"] and "threshold" in r["reason"]
+    assert r["faces"] > 0 and r["frames"] > 0
+    log = face.log_path(tmp_path)
+    assert log.exists()
+    assert stat.S_IMODE(os.stat(log).st_mode) == 0o600
+    line = face.recent_log(tmp_path)[-1]
+    assert "source=pam" in line and "match=False" in line
+    assert f"threshold={face.MATCH_THRESHOLD}" in line
+
+
+def test_verify_no_face_reason_and_cooldown_reset(tmp_path):
+    face.save_embedding("glasses", [1.0, 0.0], home=tmp_path)
+
+    class NoFace:
+        def embed(self, frame):
+            return None, None
+    r = face.verify(home=tmp_path, engine=NoFace(),
+                    capture=lambda: object(), timeout=0.4, source="test")
+    assert "no face seen" in r["reason"]
+    # Cooldown from burned attempts can be reset (UI button path).
+    lim = face.AttemptLimiter(home=tmp_path)
+    for _ in range(3):
+        lim.record(False)
+    ok, why = lim.check()
+    assert not ok and "cooldown" in why and "left" in why
+    face.clear_attempts(tmp_path)
+    assert face.AttemptLimiter(home=tmp_path).check()[0]
+
+
+def test_face_verify_resolve_user_home_from_passwd_not_env(tmp_path, monkeypatch):
+    from luma import face_verify
+    import pwd as pwd_mod
+    me = pwd_mod.getpwuid(os.getuid())
+    # $HOME pointing at /root (typical under PAM) must be ignored.
+    user, home, action = face_verify.resolve_user(
+        environ={"PAM_USER": me.pw_name, "HOME": "/root"},
+        euid=os.getuid())
+    assert user == me.pw_name
+    assert str(home) == me.pw_dir and action == "ok"
+    # Root with PAM_USER set -> drop privileges to that user.
+    _u, _h, action = face_verify.resolve_user(
+        environ={"PAM_USER": me.pw_name}, euid=0)
+    assert action == ("ok" if os.getuid() == 0 else "drop")
+    assert face_verify.ALARM_SECONDS >= face.ATTEMPT_TIMEOUT + 5
+
+
+def test_controller_lock_pause_releases_camera():
+    from luma.controller import Controller
+    from luma.settings import Settings
+
+    c = Controller(Settings())
+    c.state["enabled"] = True
+
+    class FakeCam:
+        index = 0
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    c.camera = FakeCam()
+    c.set_lock_paused(True)
+    assert c._lock_paused is True and c.camera.closed is True
+    c._tick(0.25)  # must not reopen/sample while locked
+    assert c.camera.closed is True
+    c.set_lock_paused(False)
+    assert c._lock_paused is False
+
+
+def test_autostart_has_no_delay(tmp_path, monkeypatch):
+    from luma import autostart
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    autostart.set_autostart(True)
+    text = autostart.autostart_path().read_text()
+    assert "Delay" not in text
+    assert "--minimized" in text

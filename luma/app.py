@@ -341,6 +341,12 @@ class LumaWindow(Adw.ApplicationWindow):
         card.append(row)
         card.append(self.face_status)
         card.append(self.face_message)
+        self.face_log = _label("", "dim")
+        card.append(self.face_log)
+        reset = Gtk.Button(label="Reset face attempts / cooldown")
+        reset.add_css_class("pill")
+        reset.connect("clicked", self._guarded(lambda _b: self._face_reset()))
+        card.append(reset)
         self._refresh_face_status(face_mod)
         return card
 
@@ -355,8 +361,17 @@ class LumaWindow(Adw.ApplicationWindow):
         enrolled = ", ".join(names.get(s, s) for s in slots) or "none yet"
         models = "models ready" if face_mod.models_available() else "models missing"
         pam = "PAM enabled" if pam_install.is_enabled() else "PAM not enabled"
+        if pam_install.misplaced():
+            pam += (" ⚠ MISPLACED after password auth (old-version bug, "
+                    "can never unlock) — toggle off/on or run "
+                    "sudo luma-pam-install enable")
         self.face_status.set_label(f"Enrolled: {enrolled} · {models} · {pam} · "
                                    "attempts: max 3, then password/PIN")
+        if hasattr(self, "face_log"):
+            recent = face_mod.recent_log(lines=3)
+            self.face_log.set_label(
+                "Last unlock attempts (~/.local/state/luma/face-unlock.log):\n"
+                + ("\n".join(recent) if recent else "none logged yet"))
 
     def _face_enroll(self, slot, image_path):
         label = "with glasses" if slot == "glasses" else "without glasses"
@@ -461,19 +476,30 @@ class LumaWindow(Adw.ApplicationWindow):
 
             try:
                 with self.controller.borrow_camera():
+                    # Exact PAM code path/threshold (only the attempt
+                    # counter is skipped): MATCH here = unlock would match.
                     result = face_mod.verify(
                         camera_index=self.settings.camera_index,
                         require_liveness=self.settings.face_liveness,
                         record_attempt=False,
-                        run_self_test=True)
+                        run_self_test=True, source="test")
                 msg = (f"Test: {'MATCH ✓' if result['match'] else 'no match'} "
-                       f"(confidence {result['score']:.2f}, {result['reason']})")
+                       f"(score {result['score']:.3f} vs threshold "
+                       f"{result['threshold']}, {result['reason']})")
             except Exception as exc:
                 traceback.print_exc()
                 msg = f"Test failed: {exc}"
-            GLib.idle_add(lambda: self._face_message(msg, toast=True))
+            GLib.idle_add(lambda: (self._face_message(msg, toast=True),
+                                   self._refresh_face_status()))
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _face_reset(self):
+        from . import face as face_mod
+
+        face_mod.clear_attempts()
+        self._face_message("Face attempts/cooldown reset ✓", toast=True)
+        self._refresh_face_status()
 
     def _face_delete(self):
         from . import face as face_mod
@@ -676,6 +702,12 @@ class LumaApp(Adw.Application):
 
     def do_activate(self):
         if self.window is None:
+            # Tray FIRST (v1.0.3): building the window + starting the
+            # controller took seconds on old hardware, and the tray
+            # helper was only spawned after all of it — so at login
+            # the icon appeared late. Spawn it before anything heavy.
+            self._start_tray()
+            self._watch_screen_lock()
             provider = Gtk.CssProvider()
             provider.load_from_data(CSS.encode())
             Gtk.StyleContext.add_provider_for_display(
@@ -687,11 +719,33 @@ class LumaApp(Adw.Application):
             self.controller.start()
             if self.settings.start_enabled or self.settings.enabled:
                 self.controller.set_enabled(True)
-            self._start_tray()
             self.hold()  # keep running when window hidden in tray
         if not self.minimized:
             self.window.present()
         self.minimized = False
+
+    def _watch_screen_lock(self):
+        """Release the webcam when the screen locks so the PAM
+        face-verify helper can open it at the screensaver (the
+        controller holding V4L2 open contended with unlock)."""
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        except Exception:
+            return
+        def on_signal(_c, _s, _p, _i, _m, params):
+            try:
+                locked = bool(params.unpack()[0])
+            except Exception:
+                return
+            self.controller.set_lock_paused(locked)
+        for iface in ("org.cinnamon.ScreenSaver",
+                      "org.freedesktop.ScreenSaver"):
+            try:
+                bus.signal_subscribe(None, iface, "ActiveChanged", None,
+                                     None, Gio.DBusSignalFlags.NONE,
+                                     on_signal)
+            except Exception:
+                pass
 
     # -- tray (separate GTK3 process) --------------------------------------
     def _start_tray(self):
