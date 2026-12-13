@@ -42,9 +42,21 @@ DETECT_THRESHOLD = 0.6     # YuNet score; 0.9 was far too strict for old
                            # laptop webcams (enrollment found no face)
 
 MODEL_FILES = {
-    "detector": "face_detection_yunet_2022mar.onnx",
+    # YuNet model format changed with OpenCV 4.8: 2023mar needs >=4.8,
+    # 2022mar is what <=4.7 (Mint/noble ships 4.6) understands. Ship
+    # both (232 KB) and pick by the installed OpenCV version.
+    "detector_old": "face_detection_yunet_2022mar.onnx",
+    "detector_new": "face_detection_yunet_2023mar.onnx",
     "recognizer": "face_recognition_sface_2021dec.onnx",
 }
+
+
+def detector_file(cv2_version: str) -> str:
+    try:
+        parts = tuple(int(x) for x in cv2_version.split(".")[:2])
+    except Exception:
+        parts = (4, 6)
+    return MODEL_FILES["detector_new" if parts >= (4, 8) else "detector_old"]
 
 
 def face_dir(home: Path | None = None) -> Path:
@@ -62,7 +74,7 @@ def model_dir() -> Path:
         Path("/usr/lib/luma/models"),
     ]
     for c in candidates:
-        if (c / MODEL_FILES["detector"]).exists():
+        if (c / MODEL_FILES["recognizer"]).exists():
             return c
     return candidates[0]
 
@@ -183,7 +195,7 @@ class FaceEngine:
         self.cv2 = cv2
         d = model_dir()
         self.detector = cv2.FaceDetectorYN.create(
-            str(d / MODEL_FILES["detector"]), "", (320, 320),
+            str(d / detector_file(cv2.__version__)), "", (320, 320),
             detect_threshold, 0.3, 5000)
         self.recognizer = cv2.FaceRecognizerSF.create(
             str(d / MODEL_FILES["recognizer"]), "")

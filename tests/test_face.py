@@ -246,3 +246,11 @@ def test_self_test_failure_is_clear_not_silent(tmp_path):
                     capture=lambda: object(), record_attempt=False,
                     run_self_test=True)
     assert not r["match"] and "cannot run" in r["reason"]
+
+
+def test_detector_file_matches_opencv_era():
+    assert face.detector_file("4.6.0") == "face_detection_yunet_2022mar.onnx"
+    assert face.detector_file("4.7.0") == "face_detection_yunet_2022mar.onnx"
+    assert face.detector_file("4.8.1") == "face_detection_yunet_2023mar.onnx"
+    assert face.detector_file("5.1.0") == "face_detection_yunet_2023mar.onnx"
+    assert face.detector_file("weird") == "face_detection_yunet_2022mar.onnx"
