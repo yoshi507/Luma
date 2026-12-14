@@ -87,7 +87,7 @@ def test_lightdm_not_in_video_group_warns_with_optional_fix(tmp_path):
     text = "\n".join(lines)
     assert "WARNING" in text
     assert "sudo usermod -aG video lightdm" in text
-    assert "never changes group membership automatically" in text
+    assert "never changes groups silently" in text
 
 
 def test_lightdm_world_rw_device_softens_warning(tmp_path):
@@ -112,7 +112,7 @@ def test_status_appends_lightdm_diagnostic_after_service_lines(tmp_path):
     lines = pam_install.status(pam)
     assert lines[0].startswith("cinnamon-screensaver:")
     assert lines[1].startswith("lightdm:")
-    assert any(line.startswith("lightdm camera:") for line in lines[2:])
+    assert any(line.startswith("camera group:") for line in lines[2:])
 
 
 def test_no_password_storage_or_typing_in_wake_path():

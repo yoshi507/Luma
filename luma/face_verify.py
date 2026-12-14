@@ -23,7 +23,8 @@ import syslog
 import time
 from pathlib import Path
 
-from .face import log_attempt, verify
+from .camera import identity_summary
+from .face import log_attempt, log_event, verify
 from .settings import Settings
 
 ALARM_SECONDS = 15
@@ -58,12 +59,26 @@ def main() -> int:
     user = home = None
     try:
         user, home, action = resolve_user()
+        # v1.0.6 diagnosis: log who the helper actually runs as.
+        # On lock, logind revokes its session ACL on /dev/video*, so
+        # whether this process's groups include `video` (and whether
+        # we start as root and drop, as PAM_USER, or as lightdm)
+        # decides if the camera opens at all. verify() logs the
+        # post-drop identity + device owner/mode/ACL on its line.
+        log_event(home, "pam",
+                  f"helper start PAM_USER={user} action={action} "
+                  f"{identity_summary()}")
         if action == "mismatch":
             result = {"match": False, "score": 0.0, "slot": None,
                       "reason": f"user mismatch: PAM_USER={user} but "
                                 f"euid={os.geteuid()}, falling through"}
             syslog.syslog(syslog.LOG_AUTH | syslog.LOG_WARNING,
                           f"luma-face-verify: {result['reason']}")
+            result["diagnostic"] = identity_summary()
+            result["infra_failure"] = True
+            result["attempt_counted"] = False
+            log_attempt(home, "pam", result,
+                        time.monotonic() - started)
             return 1
         if action == "drop":
             _drop_privileges(user)

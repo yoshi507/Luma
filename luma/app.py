@@ -347,6 +347,16 @@ class LumaWindow(Adw.ApplicationWindow):
         reset.add_css_class("pill")
         reset.connect("clicked", self._guarded(lambda _b: self._face_reset()))
         card.append(reset)
+        # v1.0.6: explicit, admin-approved one-time fix for the
+        # lock-screen camera permission failure (logind ACL revoked
+        # on lock; user/lightdm not in `video` group). Only enabled
+        # when the group check actually fails; never runs silently.
+        self.face_group_fix = Gtk.Button(
+            label="Fix camera group access…")
+        self.face_group_fix.add_css_class("pill")
+        self.face_group_fix.connect(
+            "clicked", self._guarded(lambda _b: self._face_group_fix()))
+        card.append(self.face_group_fix)
         self._refresh_face_status(face_mod)
         return card
 
@@ -365,13 +375,19 @@ class LumaWindow(Adw.ApplicationWindow):
             pam += (" ⚠ MISPLACED after password auth (old-version bug, "
                     "can never unlock) — toggle off/on or run "
                     "sudo luma-pam-install enable")
-        elif pam_install.is_enabled():
-            # v1.0.5: at the LightDM greeter there is no logind ACL for
-            # the camera, so warn (never silently fix) if the lightdm
-            # user cannot open /dev/video* via the video group.
-            warning = pam_install.lightdm_camera_warning()
+        # v1.0.6: BOTH the user (screensaver) and lightdm (login)
+        # need the `video` group — on lock, logind revokes its
+        # session ACL on /dev/video* (root:video 0660), so Test
+        # recognition can match in-session while PAM gets camera
+        # permission denied. Warn with the exact fix; the button
+        # below applies it only after explicit approval + pkexec.
+        warning = None
+        if slots or pam_install.is_enabled():
+            warning = pam_install.camera_group_warning()
             if warning:
                 pam += f" ⚠ {warning}"
+        if hasattr(self, "face_group_fix"):
+            self.face_group_fix.set_sensitive(warning is not None)
         self.face_status.set_label(f"Enrolled: {enrolled} · {models} · {pam} · "
                                    "attempts: max 3, then password/PIN")
         if hasattr(self, "face_log"):
@@ -507,6 +523,98 @@ class LumaWindow(Adw.ApplicationWindow):
         face_mod.clear_attempts()
         self._face_message("Face attempts/cooldown reset ✓", toast=True)
         self._refresh_face_status()
+
+    def _face_group_fix(self):
+        from . import pam_install
+
+        users = pam_install.default_camera_users()
+        missing = [e["user"] for e in pam_install.video_group_status(users)
+                   if e["exists"] and not e["in_video_group"]]
+        if not missing:
+            self._face_message(
+                "Camera group access already looks fine ✓", toast=True)
+            self._refresh_face_status()
+            return
+        dialog = Adw.AlertDialog(
+            heading="Fix camera group access?",
+            body="On lock, the system revokes its temporary camera "
+                 "permission, so face unlock needs "
+                 + " and ".join(missing)
+                 + " in the 'video' group to open the webcam "
+                 "(/dev/video0 is root:video 0660). Luma will ask "
+                 "for your admin password and run: "
+                 + pam_install.video_group_fix_command(missing)
+                 + ". Then reboot (a group change needs a new "
+                 "session; lightdm needs reboot/restart), reset "
+                 "face attempts, and test Ctrl+Alt+L hands-off. "
+                 "Nothing changes unless you approve here and in "
+                 "the admin prompt.")
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("fix", "Fix it")
+        dialog.set_response_appearance(
+            "fix", Adw.ResponseAppearance.SUGGESTED)
+
+        def on_response(_d, response):
+            if response == "fix":
+                self._face_group_fix_run(missing)
+            else:
+                self._face_message(
+                    "Cancelled — group membership unchanged.")
+
+        dialog.connect("response", self._guarded(on_response))
+        dialog.present(self)
+
+    def _face_group_fix_run(self, missing):
+        from . import pam_install
+
+        self.face_group_fix.set_sensitive(False)
+        self._face_message(
+            "Fixing camera group access — waiting for admin password…")
+
+        def work():
+            if os.environ.get("APPIMAGE"):
+                msg = ("Camera group fix needs the .deb install, or "
+                       "run in a terminal: "
+                       + pam_install.video_group_fix_command(missing)
+                       + " then reboot.")
+            else:
+                helper = (shutil.which("luma-pam-install")
+                          or "/usr/bin/luma-pam-install")
+                cmd = ["pkexec", helper, "fix-video-group"]
+                for user in missing:
+                    cmd += ["--user", user]
+                try:
+                    r = subprocess.run(cmd, capture_output=True,
+                                       text=True, timeout=120)
+                    out = "\n".join(
+                        x for x in (r.stdout.strip(),
+                                    r.stderr.strip()) if x)
+                    if r.returncode == 0:
+                        msg = ("Camera group access fixed ✓ Reboot "
+                               "now, then Reset face attempts and "
+                               "test Ctrl+Alt+L hands-off."
+                               + (f"\n{out}" if out else ""))
+                    elif r.returncode in (126, 127):
+                        msg = ("Admin password cancelled or not "
+                               "authorised — groups unchanged. "
+                               "Terminal alternative: "
+                               + pam_install.video_group_fix_command(
+                                   missing) + " then reboot.")
+                    else:
+                        msg = (f"Group fix failed (exit "
+                               f"{r.returncode}): {out or 'no output'}")
+                except FileNotFoundError:
+                    msg = ("pkexec not found — install policykit-1, "
+                           "or run: "
+                           + pam_install.video_group_fix_command(missing)
+                           + " then reboot.")
+                except Exception as exc:
+                    traceback.print_exc()
+                    msg = f"Failed: {exc}"
+            GLib.idle_add(lambda: (self._face_message(msg, toast=True),
+                                   self._refresh_face_status()))
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _face_delete(self):
         from . import face as face_mod

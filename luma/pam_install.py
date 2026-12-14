@@ -45,8 +45,10 @@ import glob
 import grp
 import os
 import pwd
+import re
 import shutil
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -145,11 +147,11 @@ def enable(pam_dir: Path = PAM_DIR, dry_run: bool = False) -> list[str]:
         if not dry_run:
             _backup_once(path)
             path.write_text("\n".join(new) + "\n")
-    if (pam_dir / "lightdm").exists():
-        actions.extend(lightdm_camera_diagnostic())
     if not actions:
         actions.append("No supported PAM services found "
                        "(cinnamon-screensaver / lightdm). Nothing changed.")
+        return actions
+    actions.extend(camera_group_diagnostic())
     return actions
 
 
@@ -192,62 +194,234 @@ def misplaced(pam_dir: Path = PAM_DIR) -> bool:
     return False
 
 
-# -- LightDM camera-permission diagnostic (v1.0.5) -------------------------
-# At the greeter there is no logind session ACL on /dev/video*, and the
-# pam_exec helper runs seteuid as the greeter user (lightdm) before the
-# real user's session exists. If that user is not in the `video` group
-# (and the device is not world-accessible) face verify at *login* can
-# fail with a camera-permission error even though screensaver unlock
-# works. Luma only ever WARNS about this and prints the optional fix;
-# it never changes group membership silently.
-def lightdm_camera_diagnostic(user: str = "lightdm",
-                              video_group: str = "video",
-                              device_paths=None,
-                              getpwnam=pwd.getpwnam,
-                              getgrall=grp.getgrall) -> list[str]:
+# -- Camera 'video' group diagnostic + explicit fix (v1.0.5/v1.0.6) -------
+# Root cause (Acer, 2026-12-14): Test recognition matched (0.674) in the
+# desktop session, but at the lock screen the PAM helper got
+# "/dev/video0 permission denied (mode crw-rw----, readable=False
+# writable=False)". In-session, systemd-logind grants the active user a
+# POSIX ACL on /dev/video0, hiding the fact that the user is not in the
+# `video` group. On lock the session goes inactive, logind REVOKES the
+# ACL, and the helper (pam_exec seteuid -> PAM_USER) faces the raw node:
+# root:video 0660. Without `video` membership it cannot open the camera.
+# The LightDM greeter user has the same problem at the login screen
+# (no session ACL there at all). So BOTH the real user and `lightdm`
+# need the group. Luma only ever WARNS automatically (status / enable /
+# app / deb postinst) and offers an explicit, admin-approved fix
+# (app button via pkexec, or `luma-pam-install fix-video-group` run
+# with sudo); it NEVER changes group membership silently.
+VIDEO_GROUP = "video"
+GREETER_USER = "lightdm"
+_USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]*[$]?$")
+
+
+def user_groups(user: str, getpwnam=pwd.getpwnam,
+                getgrall=grp.getgrall) -> set[str] | None:
+    """Group names for `user` (primary + supplementary), or None if the
+    user does not exist. Reads /etc/group, so it reflects membership
+    that will apply to NEW sessions (current session groups may lag)."""
     try:
         entry = getpwnam(user)
     except KeyError:
-        return [f"lightdm camera: user '{user}' not found; "
-                "login face unlock camera access not checked"]
-    groups = {g.gr_name for g in getgrall()
-              if user in g.gr_mem or g.gr_gid == entry.pw_gid}
+        return None
+    return {g.gr_name for g in getgrall()
+            if user in g.gr_mem or g.gr_gid == entry.pw_gid}
+
+
+def invoking_user(environ=None, getpwuid=pwd.getpwuid,
+                  geteuid=os.geteuid) -> str | None:
+    """The human who invoked us, even under sudo/pkexec (where $USER is
+    root): SUDO_USER, then PKEXEC_UID, then $USER/$LOGNAME, then euid."""
+    environ = os.environ if environ is None else environ
+    for var in ("SUDO_USER", "USER", "LOGNAME"):
+        name = (environ.get(var) or "").strip()
+        if name and name != "root":
+            return name
+    pkexec_uid = environ.get("PKEXEC_UID")
+    if pkexec_uid:
+        try:
+            return getpwuid(int(pkexec_uid)).pw_name
+        except Exception:
+            pass
+    try:
+        name = getpwuid(geteuid()).pw_name
+        return name if name != "root" else None
+    except Exception:
+        return None
+
+
+def default_camera_users(environ=None, **kwargs) -> list[str]:
+    """Users who need `video` for face unlock: the invoking user
+    (screensaver unlock runs as them) + the LightDM greeter user
+    (login-screen unlock). Deduped, order preserved."""
+    users = []
+    me = invoking_user(environ, **kwargs)
+    if me:
+        users.append(me)
+    if GREETER_USER not in users:
+        users.append(GREETER_USER)
+    return users
+
+
+def video_group_status(users=None, video_group: str = VIDEO_GROUP,
+                       getpwnam=pwd.getpwnam,
+                       getgrall=grp.getgrall) -> list[dict]:
+    """[{user, exists, in_video_group, groups}] for each user."""
+    if users is None:
+        users = default_camera_users()
+    out = []
+    for user in users:
+        groups = user_groups(user, getpwnam=getpwnam, getgrall=getgrall)
+        out.append({"user": user, "exists": groups is not None,
+                    "in_video_group": bool(groups and video_group in groups),
+                    "groups": sorted(groups or [])})
+    return out
+
+
+def video_group_fix_command(users) -> str:
+    """Exact one-time terminal fix. NOTE: usermod takes ONE login per
+    invocation (`usermod -aG video oliver lightdm` is invalid and
+    fails), so this is one command per user joined with &&."""
+    return " && ".join(f"sudo usermod -aG {VIDEO_GROUP} {u}" for u in users)
+
+
+def camera_group_diagnostic(users=None, video_group: str = VIDEO_GROUP,
+                            device_paths=None, getpwnam=pwd.getpwnam,
+                            getgrall=grp.getgrall) -> list[str]:
+    """Status lines for BOTH the invoking user and lightdm."""
     if device_paths is None:
         device_paths = sorted(glob.glob("/dev/video[0-9]*"))
-    if video_group in groups:
-        return [f"lightdm camera: '{user}' is in '{video_group}' group; "
-                "greeter should be able to open the webcam"]
-    world_rw = []
-    for dev in device_paths:
-        try:
-            mode = stat.S_IMODE(os.stat(dev).st_mode)
-        except OSError:
-            continue
-        if mode & 0o006 == 0o006:
-            world_rw.append(dev)
-    if world_rw:
-        return [f"lightdm camera: '{user}' is not in '{video_group}' "
-                f"group, but {', '.join(world_rw)} is world "
-                "read/write, so greeter camera access may still work"]
     devices = ", ".join(device_paths) if device_paths else "no /dev/video* found"
-    return [
-        f"lightdm camera: WARNING '{user}' is not in '{video_group}' "
-        f"group ({devices}); face unlock at the LightDM login screen "
-        "may fail to open the webcam (screensaver unlock unaffected). "
-        f"Optional fix, only if you want login face unlock: "
-        f"sudo usermod -aG {video_group} {user}  then reboot. "
-        "Luma never changes group membership automatically."]
+    lines = []
+    missing = []
+    for entry in video_group_status(users, video_group,
+                                    getpwnam=getpwnam, getgrall=getgrall):
+        user = entry["user"]
+        if not entry["exists"]:
+            lines.append(f"camera group: user '{user}' not found; "
+                         "camera access for them not checked")
+        elif entry["in_video_group"]:
+            lines.append(f"camera group: '{user}' is in '{video_group}' "
+                         "group; lock/login camera access should work")
+        else:
+            # World-rw device would still work without the group.
+            world_rw = []
+            for dev in device_paths:
+                try:
+                    if stat.S_IMODE(os.stat(dev).st_mode) & 0o006 == 0o006:
+                        world_rw.append(dev)
+                except OSError:
+                    continue
+            if world_rw:
+                lines.append(
+                    f"camera group: '{user}' is not in '{video_group}' "
+                    f"group, but {', '.join(world_rw)} is world "
+                    "read/write, so camera access may still work")
+            else:
+                missing.append(user)
+                lines.append(
+                    f"camera group: WARNING '{user}' is not in "
+                    f"'{video_group}' group ({devices}); in-session the "
+                    "logind ACL hides this, but on lock the ACL is "
+                    "revoked and face unlock will fail with camera "
+                    "permission denied (root:video 0660).")
+    if missing:
+        lines.append(
+            "camera group: one-time fix (explicit, Luma never changes "
+            "groups silently): click 'Fix camera group access' in the "
+            "Luma app and approve the admin prompt, or run: "
+            f"{video_group_fix_command(missing)}  then reboot "
+            "(a group change needs a new session: relogin for your "
+            "user, reboot/restart for lightdm).")
+    return lines
+
+
+def camera_group_warning(users=None, **kwargs) -> str | None:
+    """One-line warning for the UI, or None when access looks fine."""
+    status = video_group_status(users, **{
+        k: v for k, v in kwargs.items()
+        if k in ("video_group", "getpwnam", "getgrall")})
+    missing = [e["user"] for e in status
+               if e["exists"] and not e["in_video_group"]]
+    if not missing:
+        return None
+    return (f"{' and '.join(missing)} not in the 'video' group — on "
+            "lock the logind camera ACL is revoked and /dev/video0 "
+            "(root:video 0660) becomes permission-denied, so face "
+            "unlock cannot open the webcam. One-time fix: "
+            f"{video_group_fix_command(missing)} then reboot "
+            "(relogin for your user; lightdm needs reboot/restart), "
+            "or use the 'Fix camera group access' button below and "
+            "approve the admin prompt. Luma never changes groups "
+            "silently.")
+
+
+def fix_video_group(users=None, dry_run: bool = False, runner=None,
+                    geteuid=os.geteuid, getpwnam=pwd.getpwnam,
+                    getgrall=grp.getgrall) -> list[str]:
+    """EXPLICIT fix only: add missing users to the `video` group.
+
+    Called solely from the app button (pkexec, admin-approved click)
+    or `sudo luma-pam-install fix-video-group`. Never called from
+    enable/status/postinst. Requires root; validates usernames;
+    skips users already in the group or not existing; one
+    `usermod -aG video <user>` per user (usermod takes one login).
+    """
+    if users is None:
+        users = default_camera_users()
+    if runner is None:
+        def runner(cmd):
+            return subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=30)
+    lines = []
+    todo = []
+    for entry in video_group_status(users, getpwnam=getpwnam,
+                                    getgrall=getgrall):
+        user = entry["user"]
+        if not _USERNAME_RE.match(user):
+            lines.append(f"camera group: refusing unsafe username {user!r}")
+        elif not entry["exists"]:
+            lines.append(f"camera group: user '{user}' not found, skipped")
+        elif entry["in_video_group"]:
+            lines.append(f"camera group: '{user}' already in "
+                         f"'{VIDEO_GROUP}' group, nothing to do")
+        else:
+            todo.append(user)
+    if not todo:
+        lines.append("camera group: no changes needed")
+        return lines
+    if dry_run:
+        for user in todo:
+            lines.append(f"camera group: would run: "
+                         f"usermod -aG {VIDEO_GROUP} {user}")
+        return lines
+    if geteuid() != 0:
+        raise PermissionError(
+            "fix-video-group must run as root (sudo / pkexec from the "
+            "Luma app button) — or run manually: "
+            + video_group_fix_command(todo))
+    for user in todo:
+        result = runner(["usermod", "-aG", VIDEO_GROUP, user])
+        if getattr(result, "returncode", 1) != 0:
+            err = (getattr(result, "stderr", "") or "").strip()
+            raise RuntimeError(
+                f"usermod -aG {VIDEO_GROUP} {user} failed: {err}")
+        lines.append(f"camera group: added '{user}' to '{VIDEO_GROUP}' "
+                     "group")
+    lines.append("camera group: reboot now so the new group applies "
+                 "everywhere (relogin would fix your user, but "
+                 "lightdm needs a reboot/restart), then reset face "
+                 "attempts in the Luma app and test Ctrl+Alt+L "
+                 "hands-off.")
+    return lines
+
+
+# Back-compat names (v1.0.5): lightdm-only views of the above.
+def lightdm_camera_diagnostic(user: str = GREETER_USER, **kwargs) -> list[str]:
+    return camera_group_diagnostic(users=[user], **kwargs)
 
 
 def lightdm_camera_warning(**kwargs) -> str | None:
-    """One-line warning for the UI, or None when access looks fine."""
-    for line in lightdm_camera_diagnostic(**kwargs):
-        if "WARNING" in line:
-            return ("LightDM user is not in the 'video' group, so face "
-                    "unlock at login may not open the webcam. Optional: "
-                    "sudo usermod -aG video lightdm, then reboot "
-                    "(see: luma-pam-install status)")
-    return None
+    return camera_group_warning(users=[GREETER_USER], **kwargs)
 
 
 def status(pam_dir: Path = PAM_DIR) -> list[str]:
@@ -266,26 +440,40 @@ def status(pam_dir: Path = PAM_DIR) -> list[str]:
                 state = ("enabled but MISPLACED after password auth — "
                          "can never unlock; run: sudo luma-pam-install enable")
             out.append(f"{svc}: {state}")
-    if (pam_dir / "lightdm").exists():
-        out.extend(lightdm_camera_diagnostic())
+    out.extend(camera_group_diagnostic())
     return out
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="luma-pam-install")
-    parser.add_argument("action", choices=["enable", "disable", "status"])
+    parser.add_argument("action", choices=["enable", "disable", "status",
+                                           "fix-video-group"],
+                        help="fix-video-group: EXPLICIT one-time fix, "
+                             "adds you + lightdm to the 'video' group "
+                             "(run with sudo; never runs automatically)")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--user", action="append", dest="users",
+                        help="user for fix-video-group (repeatable; "
+                             "default: invoking user + lightdm)")
     args = parser.parse_args(argv)
     if args.action in ("enable", "disable") and not args.dry_run \
             and not Path("/etc/pam.d").exists():
         print("No /etc/pam.d — nothing to do.", file=sys.stderr)
         return 1
-    fn = {"enable": enable, "disable": disable, "status": status}[args.action]
     try:
-        lines = fn(dry_run=args.dry_run) if args.action != "status" else fn()
-    except PermissionError:
-        print("Permission denied — run with sudo / via the Luma UI toggle.",
-              file=sys.stderr)
+        if args.action == "status":
+            lines = status()
+        elif args.action == "fix-video-group":
+            lines = fix_video_group(users=args.users, dry_run=args.dry_run)
+        else:
+            fn = {"enable": enable, "disable": disable}[args.action]
+            lines = fn(dry_run=args.dry_run)
+    except PermissionError as exc:
+        print(f"Permission denied — {exc} "
+              "(run with sudo / via the Luma UI).", file=sys.stderr)
+        return 1
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
         return 1
     print("\n".join(lines))
     if args.action == "enable" and not args.dry_run and not is_enabled():

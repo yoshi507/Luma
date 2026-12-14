@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eux
 cd "$(dirname "$0")/.."
-VERSION="${1:-1.0.5}"
+VERSION="${1:-1.0.6}"
 sh packaging/fetch-models.sh
 ROOT="dist/deb-root"
 rm -rf "$ROOT" dist/*.deb
@@ -14,7 +14,7 @@ cp models/*.onnx "$ROOT/usr/share/luma/models/"
 cp data/luma.desktop "$ROOT/usr/share/applications/"
 cp data/luma.svg "$ROOT/usr/share/icons/hicolor/scalable/apps/luma.svg"
 cp data/90-luma-backlight.rules "$ROOT/lib/udev/rules.d/"
-cp README.md NOTICE "$ROOT/usr/share/doc/luma/"
+cp README.md CHANGELOG.md NOTICE "$ROOT/usr/share/doc/luma/"
 for name in luma luma-face-verify luma-pam-install; do :; done
 cat > "$ROOT/usr/bin/luma" <<'EOS'
 #!/bin/sh
@@ -60,6 +60,12 @@ udevadm control --reload-rules 2>/dev/null || true
 # anyone who has not already enabled it; never fails the install.
 if grep -qs "luma-face-unlock" /etc/pam.d/cinnamon-screensaver /etc/pam.d/lightdm 2>/dev/null; then
   /usr/bin/luma-pam-install enable >/dev/null 2>&1 || true
+  # v1.0.6: WARN ONLY about the `video` group. On lock, logind
+  # revokes its session ACL on /dev/video* (root:video 0660), so
+  # face unlock needs the user + lightdm in `video`. Installing a
+  # package must NEVER silently change group membership: print the
+  # status/fix and let the user approve it in the app or terminal.
+  /usr/bin/luma-pam-install status 2>/dev/null | grep -i "camera group" || true
 fi
 udevadm trigger --subsystem-match=backlight 2>/dev/null || true
 gtk-update-icon-cache -q /usr/share/icons/hicolor 2>/dev/null || true

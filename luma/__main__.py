@@ -12,7 +12,9 @@ from . import __version__
 
 def diagnostics() -> dict:
     from . import backlight as bl
-    from .camera import list_cameras
+    from . import pam_install
+    from .camera import (camera_device_status, identity_summary,
+                         list_cameras)
     from .settings import Settings
 
     settings = Settings.load()
@@ -33,6 +35,12 @@ def diagnostics() -> dict:
         "pygobject": pygobject,
         "opencv": opencv,
         "cameras": list_cameras(),
+        "camera_device": camera_device_status(settings.camera_index),
+        "identity": identity_summary(),
+        # v1.0.6: both the user and lightdm need the `video` group;
+        # on lock logind revokes its session ACL on /dev/video*.
+        "video_group": pam_install.video_group_status(),
+        "video_group_warning": pam_install.camera_group_warning(),
         "backlights": [{"name": b.name, "type": b.type, "max": b.max_brightness,
                         "percent": b.percent} for b in devices],
         "selected_backlight": devices[0].name if devices else None,

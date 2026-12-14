@@ -155,11 +155,16 @@ def log_attempt(home: Path | None, source: str, result: dict,
         path.parent.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
         dur = f" duration={duration:.1f}s" if duration is not None else ""
+        diag = result.get("diagnostic")
         line = (f"{stamp} source={source} match={result.get('match')} "
                 f"score={result.get('score')} threshold={MATCH_THRESHOLD} "
                 f"slot={result.get('slot')} frames={result.get('frames')} "
                 f"faces={result.get('faces')}{dur} "
-                f"reason={result.get('reason')}\n")
+                f"camera=video{result.get('camera_index')} "
+                f"infra_failure={result.get('infra_failure')} "
+                f"attempt_counted={result.get('attempt_counted')} "
+                f"reason={result.get('reason')}"
+                + (f" diagnostic=[{diag}]" if diag else "") + "\n")
         # Rotate crudely: keep the tail once the log passes ~256 KB.
         try:
             if path.exists() and path.stat().st_size > 256_000:
@@ -399,22 +404,57 @@ def _movement(face_a: list, face_b: list) -> float:
     return sum(dists) / len(dists)
 
 
+def _camera_fix_hint(user: str | None) -> str:
+    """Exact one-time group fix for the log/UI. usermod takes ONE login
+    per invocation, so one command per user (oliver + lightdm)."""
+    users = []
+    if user and user not in ("root", "?"):
+        users.append(user)
+    if "lightdm" not in users:
+        users.append("lightdm")
+    cmd = " && ".join(f"sudo usermod -aG video {u}" for u in users)
+    return (f"one-time fix: {cmd} then reboot (group change needs a "
+            f"new session; lightdm needs reboot/restart), or click "
+            f"'Fix camera group access' in the Luma app")
+
+
 def verify(camera_index: int = 0, home: Path | None = None,
            timeout: float = ATTEMPT_TIMEOUT, require_liveness: bool = True,
            engine: FaceEngine | None = None, capture=None,
            record_attempt: bool = True, run_self_test: bool = False,
-           source: str = "verify", camera_factory=None) -> dict:
+           source: str = "verify", camera_factory=None,
+           dev_root: str = "/dev", device_status_fn=None,
+           identity_fn=None) -> dict:
     """One verification attempt. NEVER raises; never grants on error.
 
     Returns {"match", "score" (best seen), "slot", "reason", "frames",
-    "faces", "threshold"}. `capture` is injectable for tests.
-    Every attempt is logged to ~/.local/state/luma/face-unlock.log.
+    "faces", "threshold", "infra_failure", "attempt_counted",
+    "camera_index", "diagnostic"}. `capture`/`camera_factory`/
+    `device_status_fn`/`identity_fn` are injectable for tests.
+    Every attempt is logged to ~/.local/state/luma/face-unlock.log,
+    including a diagnostic with process uid/euid/gid/groups and the
+    camera device owner/mode/ACL (v1.0.6: on lock, logind revokes
+    its session ACL on /dev/video*, so a user who is not in the
+    `video` group gets permission denied at the lock screen even
+    though Test recognition matched in-session).
+    Infrastructure failures (camera missing/permission/busy/read
+    failure with zero frames, not enrolled, models missing) NEVER
+    count toward the max-3 attempt budget — no face was tried.
     The UI Test button calls this exact path (record_attempt=False) so
     a MATCH there means the PAM helper would match too.
     """
     started = time.monotonic()
     result = {"match": False, "score": 0.0, "slot": None, "reason": "no match",
-              "frames": 0, "faces": 0, "threshold": MATCH_THRESHOLD}
+              "frames": 0, "faces": 0, "threshold": MATCH_THRESHOLD,
+              "infra_failure": False, "attempt_counted": False,
+              "camera_index": camera_index, "diagnostic": None}
+    # Identity first: even early failures log who the helper ran as.
+    try:
+        from .camera import identity_summary, process_identity
+        identity = identity_fn() if identity_fn else process_identity()
+        result["diagnostic"] = identity_summary(identity)
+    except Exception:
+        identity = {}
     limiter = AttemptLimiter(home)
     allowed, why = limiter.check() if record_attempt else (True, "test mode")
     if not allowed:
@@ -424,12 +464,14 @@ def verify(camera_index: int = 0, home: Path | None = None,
     try:
         slots = enrolled_slots(home)
         if not slots:
+            result["infra_failure"] = True
             result["reason"] = (f"not enrolled (looked in "
                                 f"{face_dir(home) / 'enrollment.json'})")
             log_attempt(home, source, result, time.monotonic() - started)
             return result
         if engine is None:
             if not models_available():
+                result["infra_failure"] = True
                 result["reason"] = f"models missing in {model_dir()}"
                 log_attempt(home, source, result, time.monotonic() - started)
                 return result
@@ -441,103 +483,250 @@ def verify(camera_index: int = 0, home: Path | None = None,
         first_face = None
         best_score = -1.0
         max_move = 0.0
-        cam = None
-        if capture is None:
-            from .camera import Camera, describe_camera_failure
 
-            factory = camera_factory or (
-                lambda: Camera(camera_index, width=640, height=480))
-            # Camera may be briefly held (auto-brightness periodic
-            # sample, greeter settling): retry opening for most of the
-            # budget, keeping ~2s to actually capture/recognise if it
-            # frees late (v1.0.4; was half the budget).
-            reserve = min(2.0, timeout / 4)
-            open_deadline = max(time.monotonic(),
-                                deadline - reserve)
-            while True:
-                cam = factory()
-                if cam.open():
-                    break
-                cam.close()
-                cam = None
-                if time.monotonic() >= open_deadline:
-                    break
-                time.sleep(0.25)
-            if cam is None:
-                # Say WHICH failure: missing device, permission, or
-                # busy (with holder if visible) — "busy or missing"
-                # sent us guessing. Camera failures do NOT count
-                # toward the 3-attempt limit: no face was ever tried,
-                # and our own auto-brightness contention burning the
-                # budget into cooldown was part of the v1.0.3 failure.
+        # Build the list of (index, capture_fn, cam) attempts. With an
+        # injected `capture` there is exactly one; otherwise we may
+        # fall back across /dev/video* nodes (v1.0.6).
+        if capture is not None:
+            attempts = [(camera_index, capture, None)]
+            open_failures = []
+        else:
+            attempts, open_failures = _open_cameras(
+                camera_index, deadline, timeout, camera_factory,
+                dev_root, device_status_fn, result)
+            if not attempts:
+                # Camera could not be opened on ANY candidate. Say
+                # WHICH failure per device (missing / permission /
+                # busy + owner/mode/ACL) — and do NOT burn the
+                # 3-attempt budget: no face was ever tried. Camera
+                # permission failure in particular (logind ACL
+                # revoked on lock, user not in `video`) must not
+                # push the user into cooldown (v1.0.6).
+                result["infra_failure"] = True
                 result["reason"] = ("camera could not be opened: "
-                                    + describe_camera_failure(camera_index))
-                log_attempt(home, source, result, time.monotonic() - started)
+                                    + "; ".join(open_failures)
+                                    + " (attempt not counted)")
+                if any("permission denied" in f for f in open_failures):
+                    user = (os.environ.get("PAM_USER")
+                            or identity.get("user"))
+                    result["reason"] += "; " + _camera_fix_hint(user)
+                log_attempt(home, source, result,
+                            time.monotonic() - started)
                 return result
-            capture = lambda: cam.capture()[0]  # noqa: E731
-        try:
-            empty_reads = 0
-            while time.monotonic() < deadline:
-                frame = capture()
-                if frame is None:
-                    empty_reads += 1
-                    result["reason"] = "camera read failed"
-                    if empty_reads >= 20:
-                        break
-                    time.sleep(0.1)
-                    continue
+            if open_failures:
+                result["diagnostic"] = (
+                    (result["diagnostic"] or "") + " fallback: "
+                    + "; ".join(open_failures)).strip()
+
+        for attempt_pos, (cam_index, capture_fn, cam) in enumerate(attempts):
+            result["camera_index"] = cam_index
+            frames_before = result["frames"]
+            try:
                 empty_reads = 0
-                result["frames"] += 1
-                embedding, face = engine.embed(frame)
-                if embedding is None:
-                    time.sleep(0.05)
-                    continue
-                result["faces"] += 1
-                slot, score = best_match(embedding, home)
-                if score > best_score:
-                    best_score = score
-                    result.update(score=round(score, 3), slot=slot)
-                if score < MATCH_THRESHOLD:
-                    time.sleep(0.05)
-                    continue
-                if require_liveness:
-                    if first_face is None:
-                        first_face = face
-                        time.sleep(0.4)
+                while time.monotonic() < deadline:
+                    frame = capture_fn()
+                    if frame is None:
+                        empty_reads += 1
+                        result["reason"] = "camera read failed"
+                        if empty_reads >= 20:
+                            break
+                        time.sleep(0.1)
                         continue
-                    move = _movement(first_face, face)
-                    max_move = max(max_move, move)
-                    if move < 0.002:
-                        time.sleep(0.15)
+                    empty_reads = 0
+                    result["frames"] += 1
+                    embedding, face = engine.embed(frame)
+                    if embedding is None:
+                        time.sleep(0.05)
                         continue
-                    if move > 0.25:
-                        first_face = face  # too jumpy; restart liveness
+                    result["faces"] += 1
+                    slot, score = best_match(embedding, home)
+                    if score > best_score:
+                        best_score = score
+                        result.update(score=round(score, 3), slot=slot)
+                    if score < MATCH_THRESHOLD:
+                        time.sleep(0.05)
                         continue
-                result["match"] = True
-                result["reason"] = "match"
-                break
-            else:
-                # Deadline hit: say precisely which stage failed.
-                if result["faces"] == 0:
-                    result["reason"] = (
-                        f"no face seen in {result['frames']} frames "
-                        f"(dark, too far, or camera covered?)")
-                elif best_score < MATCH_THRESHOLD:
-                    result["reason"] = (
-                        f"face not recognised: best score "
-                        f"{best_score:.3f} < threshold {MATCH_THRESHOLD}")
-                elif require_liveness:
-                    result["reason"] = (
-                        f"liveness: score ok but max movement "
-                        f"{max_move:.4f} too small (photo? move slightly)")
+                    if require_liveness:
+                        if first_face is None:
+                            first_face = face
+                            time.sleep(0.4)
+                            continue
+                        move = _movement(first_face, face)
+                        max_move = max(max_move, move)
+                        if move < 0.002:
+                            time.sleep(0.15)
+                            continue
+                        if move > 0.25:
+                            first_face = face  # too jumpy; restart
+                            continue
+                    result["match"] = True
+                    result["reason"] = "match"
+                    break
                 else:
-                    result["reason"] = "timeout"
-        finally:
-            if cam is not None:
-                cam.close()
+                    # Deadline hit: say precisely which stage failed.
+                    if result["faces"] == 0 and result["frames"] > 0:
+                        result["reason"] = (
+                            f"no face seen in {result['frames']} frames "
+                            f"(dark, too far, or camera covered?)")
+                    elif result["frames"] == 0:
+                        result["reason"] = "camera read failed"
+                    elif best_score < MATCH_THRESHOLD:
+                        result["reason"] = (
+                            f"face not recognised: best score "
+                            f"{best_score:.3f} < threshold "
+                            f"{MATCH_THRESHOLD}")
+                    elif require_liveness:
+                        result["reason"] = (
+                            f"liveness: score ok but max movement "
+                            f"{max_move:.4f} too small (photo? move "
+                            f"slightly)")
+                    else:
+                        result["reason"] = "timeout"
+            finally:
+                if cam is not None:
+                    cam.close()
+                close_fn = getattr(capture_fn, "close", None)
+                if close_fn is not None:
+                    close_fn()
+            if result["match"]:
+                break
+            # Opened but produced zero frames (e.g. a metadata node
+            # /dev/video1): infrastructure, try the next candidate
+            # if time remains instead of burning the attempt.
+            if (result["frames"] == frames_before
+                    and attempt_pos + 1 < len(attempts)
+                    and time.monotonic() < deadline):
+                result["diagnostic"] = (
+                    (result["diagnostic"] or "")
+                    + f" video{cam_index}: opened but no frames, "
+                      "trying next device").strip()
+                continue
+            break
+        if not result["match"] and result["frames"] == 0:
+            result["infra_failure"] = True
+            if "attempt not counted" not in result["reason"]:
+                result["reason"] += " (attempt not counted)"
     except Exception as exc:  # fail through to password, never grant
         result = {**result, "match": False, "reason": f"error: {exc}"}
-    if record_attempt:
+    if record_attempt and (result["match"] or not result["infra_failure"]):
         limiter.record(result["match"])
+        result["attempt_counted"] = True
     log_attempt(home, source, result, time.monotonic() - started)
     return result
+
+
+def _open_cameras(camera_index, deadline, timeout, camera_factory,
+                  dev_root, device_status_fn, result):
+    """Open candidate cameras in order; return (attempts, failures).
+
+    attempts: [(index, capture_fn, cam)] — usually one, but if the
+    first opened device yields no frames the caller may fall through
+    to the next, so we open lazily one at a time via a list built
+    here only as far as needed... in practice: try candidates until
+    one opens; ALSO keep later candidates as (index, None, None)
+    placeholders opened on demand by _LazyCapture. Simpler and safe:
+    open the first that works, and wrap remaining candidates lazily.
+    """
+    from .camera import (Camera, camera_device_status,
+                         camera_failure_kind, candidate_camera_indices,
+                         describe_camera_failure)
+
+    status_fn = device_status_fn or (
+        lambda idx: camera_device_status(idx, dev_root=dev_root))
+
+    def make_cam(idx):
+        if camera_factory is None:
+            return Camera(idx, width=640, height=480)
+        try:
+            import inspect
+            params = inspect.signature(camera_factory).parameters
+            takes_arg = any(
+                p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD,
+                           p.VAR_POSITIONAL)
+                for p in params.values())
+        except (TypeError, ValueError):
+            takes_arg = False
+        return camera_factory(idx) if takes_arg else camera_factory()
+
+    candidates = candidate_camera_indices(camera_index, dev_root)
+    failures = []
+    # Camera may be briefly held (auto-brightness periodic sample,
+    # greeter settling): retry a BUSY device for most of the budget,
+    # keeping ~2s to capture/recognise if it frees late (v1.0.4).
+    # Permission/missing will not fix themselves within one attempt,
+    # so those fall back to the next /dev/video* immediately
+    # (v1.0.6) instead of retrying pointlessly until the deadline.
+    reserve = min(2.0, timeout / 4)
+    open_deadline = max(time.monotonic(), deadline - reserve)
+    for pos, idx in enumerate(candidates):
+        last = pos == len(candidates) - 1
+        while True:
+            cam = make_cam(idx)
+            if cam.open():
+                st = status_fn(idx)
+                result["diagnostic"] = (
+                    (result["diagnostic"] or "")
+                    + f" device={st['path']} mode={st.get('mode')} "
+                      f"({st.get('mode_octal')}) "
+                      f"owner={st.get('owner')}:{st.get('group')} "
+                      f"acl={st.get('acl')}").strip()
+                attempts = [(idx, (lambda c=cam: c.capture()[0]), cam)]
+                for later in candidates[pos + 1:]:
+                    attempts.append((later, _LazyCapture(
+                        later, make_cam, status_fn, failures), None))
+                return attempts, failures
+            cam.close()
+            st = status_fn(idx)
+            kind = camera_failure_kind(st)
+            if kind == "permission":
+                failures.append(describe_camera_failure(
+                    idx, dev_root=dev_root, status=st))
+                break  # next candidate, no retry
+            if kind == "missing" and not last:
+                failures.append(describe_camera_failure(
+                    idx, dev_root=dev_root, status=st))
+                break  # next candidate
+            # Busy (or missing with nowhere else to go: device may
+            # still be enumerating) — retry until open_deadline.
+            if time.monotonic() >= open_deadline:
+                failures.append(describe_camera_failure(
+                    idx, dev_root=dev_root, status=st))
+                break
+            time.sleep(0.25)
+    return [], failures
+
+
+class _LazyCapture:
+    """Capture callable that opens its camera on first use (fallback
+    candidate kept in reserve; closed by verify via cam=None path —
+    so it closes itself when reads keep failing / on match the
+    process exits anyway; explicit close() for tests)."""
+
+    def __init__(self, index, make_cam, status_fn, failures):
+        self.index = index
+        self._make_cam = make_cam
+        self._status_fn = status_fn
+        self._failures = failures
+        self._cam = None
+        self._tried = False
+
+    def __call__(self):
+        if not self._tried:
+            self._tried = True
+            cam = self._make_cam(self.index)
+            if cam.open():
+                self._cam = cam
+            else:
+                cam.close()
+                from .camera import describe_camera_failure
+                self._failures.append(describe_camera_failure(
+                    self.index, status=self._status_fn(self.index)))
+                return None
+        if self._cam is None:
+            return None
+        return self._cam.capture()[0]
+
+    def close(self):
+        if self._cam is not None:
+            self._cam.close()
+            self._cam = None

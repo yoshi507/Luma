@@ -64,6 +64,35 @@ If anything misbehaves: `Ctrl+Alt+F3`, log in with your password, then
 sudo luma-pam-install disable
 ```
 
+**v1.0.6 fix — lock-screen camera permission denied (video group):**
+Test recognition matched in-session (0.674) but PAM at the lock screen
+failed with `/dev/video0 permission denied (mode crw-rw----)`. Cause:
+in your desktop session systemd-logind grants you a temporary ACL on
+`/dev/video0`, hiding that you are not in the `video` group; on lock
+the session goes inactive and logind **revokes** that ACL, leaving the
+raw device node `root:video 0660`, which the PAM helper (running as
+you for the screensaver, via LightDM for login) cannot open. Both
+your user **and** the `lightdm` greeter user need the `video` group.
+Luma now checks both (app status, `luma-pam-install status`,
+`luma --check`, deb install warning) and offers an explicit
+**Fix camera group access…** button in the app (confirmation +
+admin-password prompt, then it runs the usermod commands) — it never
+changes group membership silently, and the .deb postinst only warns.
+Terminal equivalent (note: `usermod` takes one user per command, so
+this is two commands):
+
+```bash
+sudo usermod -aG video oliver && sudo usermod -aG video lightdm
+# then reboot (group change needs a new session: relogin fixes your
+# user, lightdm needs a reboot/restart)
+```
+
+(Replace `oliver` with your username.) The PAM helper also logs its
+uid/euid/gid/groups plus the device owner/mode/ACL on every attempt,
+falls back to other `/dev/video*` devices if the configured one is
+permission-denied/missing, and camera-permission (and other camera
+infrastructure) failures never count toward the max-3 attempt budget.
+
 **v1.0.5 fix — hands-off lock never started PAM:** Cinnamon keeps the
 unlock widget hidden until mouse/key activity, and the PAM conversation
 (face helper first) only starts on that wake activity — so locking and
@@ -134,23 +163,24 @@ test login.
 ### Linux Mint / Ubuntu (.deb — recommended)
 
 ```bash
-curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.5/luma_1.0.5_all.deb
-sudo apt install ./luma_1.0.5_all.deb
+curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.6/luma_1.0.6_all.deb
+sudo apt install ./luma_1.0.6_all.deb
 luma --check   # diagnostics: camera, backlight, models
 luma
 ```
 
 The .deb installs a udev rule granting the `video` group backlight write
-access (make sure your user is in `video`: `sudo usermod -aG video $USER`,
-then log back in). Without it, Luma falls back to systemd-logind's
+access. Face unlock also needs your user and `lightdm` in `video`
+(see the v1.0.6 note above; the app checks and offers the explicit
+fix). Without it, Luma falls back to systemd-logind's
 `SetBrightness`, which works for the active local session.
 
 ### AppImage (other Linux)
 
 ```bash
-curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.5/Luma-1.0.5-x86_64.AppImage
-chmod +x Luma-1.0.5-x86_64.AppImage
-./Luma-1.0.5-x86_64.AppImage
+curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.6/Luma-1.0.6-x86_64.AppImage
+chmod +x Luma-1.0.6-x86_64.AppImage
+./Luma-1.0.6-x86_64.AppImage
 ```
 
 The AppImage bundles Luma, OpenCV and the face models. GTK4 + Libadwaita +
@@ -179,8 +209,8 @@ Headless mode: `luma --daemon`. Diagnostics: `luma --check`.
 ```bash
 sh packaging/fetch-models.sh   # YuNet + SFace ONNX, SHA-pinned
 python3 -m pytest tests -q
-sh packaging/build-deb.sh 1.0.5
-sh packaging/build-appimage.sh 1.0.5
+sh packaging/build-deb.sh 1.0.6
+sh packaging/build-appimage.sh 1.0.6
 ```
 
 Python 3.10+, GTK4 + Libadwaita, OpenCV (V4L2). MIT licensed; face models
