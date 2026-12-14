@@ -114,7 +114,7 @@ class Controller:
         finally:
             with self._lock:
                 self._camera_paused = False
-                self._last_sample = 0.0  # resample promptly on resume
+                self._last_sample = float('-inf')  # resample promptly
 
     def set_lock_paused(self, locked: bool) -> bool:
         """Screen lock/unlock hook (app subscribes to the screensaver
@@ -132,7 +132,7 @@ class Controller:
                 if self.state["enabled"]:
                     self.state["status"] = "Screen locked — camera released"
             else:
-                self._last_sample = 0.0  # resample promptly on unlock
+                self._last_sample = float('-inf')  # resample promptly
             return changed
 
     def apply_settings(self) -> None:
@@ -169,7 +169,9 @@ class Controller:
             # throttled inside _tick by update_interval.
             self._stop.wait(0.25)
 
-    _last_sample = 0.0
+    # -inf, not 0.0: time.monotonic() can be < update_interval
+    # on a freshly booted machine, delaying the first sample.
+    _last_sample = float('-inf')
 
     def _tick(self, dt: float) -> None:
         with self._lock:

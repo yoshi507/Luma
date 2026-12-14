@@ -117,7 +117,7 @@ def test_tick_between_samples_does_not_reopen_camera():
     cam = CountingCam()
     c = make_controller(cam)
     c.settings.update_interval = 30.0
-    c._last_sample = 0.0
+    c._last_sample = float('-inf')
     c._tick(0.25)          # samples once
     assert cam.opens == 1
     c._tick(0.25)          # inside interval: no reopen
@@ -131,7 +131,7 @@ def test_lock_pause_blocks_sampling_and_reports_change():
     c = make_controller(cam)
     assert c.set_lock_paused(True) is True
     assert c.set_lock_paused(True) is False   # dedupe duplicate signals
-    c._last_sample = 0.0
+    c._last_sample = float('-inf')
     c._tick(0.25)
     assert cam.opens == 0                     # never opens while locked
     assert c.set_lock_paused(False) is True
@@ -143,7 +143,7 @@ def test_borrow_camera_still_pauses_sampling():
     cam = CountingCam()
     c = make_controller(cam)
     with c.borrow_camera():
-        c._last_sample = 0.0
+        c._last_sample = float('-inf')
         c._tick(0.25)
         assert cam.opens == 0
     c._tick(0.25)
