@@ -365,6 +365,13 @@ class LumaWindow(Adw.ApplicationWindow):
             pam += (" ⚠ MISPLACED after password auth (old-version bug, "
                     "can never unlock) — toggle off/on or run "
                     "sudo luma-pam-install enable")
+        elif pam_install.is_enabled():
+            # v1.0.5: at the LightDM greeter there is no logind ACL for
+            # the camera, so warn (never silently fix) if the lightdm
+            # user cannot open /dev/video* via the video group.
+            warning = pam_install.lightdm_camera_warning()
+            if warning:
+                pam += f" ⚠ {warning}"
         self.face_status.set_label(f"Enrolled: {enrolled} · {models} · {pam} · "
                                    "attempts: max 3, then password/PIN")
         if hasattr(self, "face_log"):
@@ -704,6 +711,12 @@ class LumaApp(Adw.Application):
         self.controller = Controller(self.settings)
         self.window: LumaWindow | None = None
         self.tray: subprocess.Popen | None = None
+        # v1.0.5 PAM wake: session bus + once-per-lock-episode gate.
+        from .lock_wake import LockEpisodeGate
+
+        self._session_bus = None
+        self._lock_wake_gate = LockEpisodeGate()
+        self._lock_wake_source: int | None = None
 
     def do_activate(self):
         if self.window is None:
@@ -730,14 +743,17 @@ class LumaApp(Adw.Application):
         self.minimized = False
 
     def _watch_screen_lock(self):
-        """Belt-and-braces (v1.0.4): pause sampling while locked.
+        """Pause sampling while locked (v1.0.4) and wake PAM (v1.0.5).
 
-        Periodic capture already releases the webcam between samples,
-        so unlock no longer depends on this signal arriving — on
-        Oliver's Mint it apparently never did (or raced the PAM
-        helper), which is why v1.0.3 still got frames=0. Lock/unlock
-        events are logged to face-unlock.log so we can see whether
-        the signal arrives at all, and via which interface."""
+        Periodic capture already releases the webcam between samples.
+        v1.0.5: Cinnamon only starts the PAM conversation (face helper
+        first) on wake activity, so a hands-off lock never ran face
+        verify at all. On the lock signal we therefore call the
+        screensaver's SimulateUserActivity once, ~1.2s later, if face
+        unlock is enabled and enrolled — the same thing a mouse wiggle
+        does. No password is stored or typed; failure falls through to
+        the password prompt, and the max-3/cooldown limiter is
+        untouched. Lock/unlock/wake events are logged."""
         from .face import log_event
 
         try:
@@ -746,6 +762,7 @@ class LumaApp(Adw.Application):
             log_event(None, "app",
                       f"screen-lock watch unavailable: {exc}")
             return
+        self._session_bus = bus
 
         def make_handler(iface):
             def on_signal(_c, _s, _p, _i, _m, params):
@@ -758,6 +775,7 @@ class LumaApp(Adw.Application):
                               f"screen {'locked' if locked else 'unlocked'} "
                               f"via {iface} ActiveChanged; "
                               f"sampling {'paused' if locked else 'resumed'}")
+                self._on_lock_episode(locked, iface)
             return on_signal
 
         for iface in ("org.cinnamon.ScreenSaver",
@@ -770,6 +788,100 @@ class LumaApp(Adw.Application):
             except Exception as exc:
                 log_event(None, "app",
                           f"screen-lock subscribe failed for {iface}: {exc}")
+
+    # -- v1.0.5: wake the unlock dialog so PAM/face verify runs -----------
+    def _face_wake_eligible(self) -> tuple[bool, str]:
+        from . import face as face_mod
+        from . import pam_install
+
+        if not self.settings.face_unlock_enabled:
+            return False, "face unlock not enabled in settings"
+        if not pam_install.is_enabled():
+            return False, "face unlock PAM line not enabled"
+        if not face_mod.enrolled_slots():
+            return False, "no face enrolled"
+        return True, "face unlock enabled and enrolled"
+
+    def _on_lock_episode(self, locked: bool, iface: str):
+        from .face import log_event
+        from .lock_wake import WAKE_DELAY_MS
+
+        action = self._lock_wake_gate.active_changed(locked)
+        if action == "cancel":
+            if self._lock_wake_source is not None:
+                GLib.source_remove(self._lock_wake_source)
+                self._lock_wake_source = None
+            log_event(None, "app",
+                      "unlocked before PAM wake fired; wake cancelled")
+            return
+        if action != "schedule":
+            return
+        eligible, reason = self._face_wake_eligible()
+        if not eligible:
+            self._lock_wake_gate.wake_skipped()
+            log_event(None, "app",
+                      f"PAM wake skipped on lock via {iface}: {reason}")
+            return
+        self._lock_wake_source = GLib.timeout_add(
+            WAKE_DELAY_MS, self._fire_lock_wake)
+        log_event(None, "app",
+                  f"PAM wake scheduled in {WAKE_DELAY_MS}ms "
+                  f"(lock via {iface}; {reason})")
+
+    def _fire_lock_wake(self):
+        from .face import log_event
+        from .lock_wake import WAKE_TARGETS
+
+        self._lock_wake_source = None
+        if not self._lock_wake_gate.wake_fired():
+            return False
+        eligible, reason = self._face_wake_eligible()
+        if not eligible:
+            log_event(None, "app", f"PAM wake skipped at fire time: {reason}")
+            return False
+        if self._session_bus is None:
+            log_event(None, "app", "PAM wake failed: no session bus")
+            return False
+        log_event(None, "app",
+                  "PAM wake firing SimulateUserActivity "
+                  "(starts PAM; face verify runs first)")
+        self._call_simulate_user_activity(list(WAKE_TARGETS))
+        return False
+
+    def _call_simulate_user_activity(self, targets):
+        from .face import log_event
+        from .lock_wake import WAKE_METHOD
+
+        if not targets:
+            log_event(None, "app",
+                      "PAM wake failed: no screensaver accepted "
+                      "SimulateUserActivity; password prompt still "
+                      "appears on mouse/key activity")
+            return
+        name, path, iface = targets[0]
+
+        def done(bus, result):
+            try:
+                bus.call_finish(result)
+            except Exception as exc:
+                log_event(None, "app",
+                          f"PAM wake SimulateUserActivity via {name} "
+                          f"failed: {exc}")
+                self._call_simulate_user_activity(targets[1:])
+                return
+            log_event(None, "app",
+                      f"PAM wake SimulateUserActivity via {name} ok; "
+                      "unlock dialog/PAM should now be running")
+
+        try:
+            self._session_bus.call(
+                name, path, iface, WAKE_METHOD, None, None,
+                Gio.DBusCallFlags.NO_AUTO_START, 3000, None, done)
+        except Exception as exc:
+            log_event(None, "app",
+                      f"PAM wake SimulateUserActivity via {name} "
+                      f"could not start: {exc}")
+            self._call_simulate_user_activity(targets[1:])
 
     # -- tray (separate GTK3 process) --------------------------------------
     def _start_tray(self):
@@ -810,6 +922,9 @@ class LumaApp(Adw.Application):
                 self.tray = None
 
     def quit_app(self):
+        if self._lock_wake_source is not None:
+            GLib.source_remove(self._lock_wake_source)
+            self._lock_wake_source = None
         self.controller.shutdown()
         if self.tray:
             try:

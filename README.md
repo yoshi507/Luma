@@ -64,6 +64,21 @@ If anything misbehaves: `Ctrl+Alt+F3`, log in with your password, then
 sudo luma-pam-install disable
 ```
 
+**v1.0.5 fix — hands-off lock never started PAM:** Cinnamon keeps the
+unlock widget hidden until mouse/key activity, and the PAM conversation
+(face helper first) only starts on that wake activity — so locking and
+touching nothing meant face verify never ran. Luma now calls the
+screensaver's own `SimulateUserActivity` D-Bus method once, ~1.2s after
+the lock signal, when face unlock is enabled and enrolled (debounced to
+once per lock episode, logged to `face-unlock.log`). That is exactly
+what a mouse wiggle does: dialog shows, PAM starts, face match unlocks,
+any failure falls through to the password prompt. No password is stored
+or typed, and the max-3-attempts + cooldown limiter is unchanged.
+`luma-pam-install status` also warns if the LightDM greeter user is not
+in the `video` group (login-screen camera access; optional
+`sudo usermod -aG video lightdm` + reboot — Luma never changes groups
+automatically).
+
 **v1.0.4 fix — camera busy at the lock screen:** recognition matched
 in the app (score 0.736) but PAM attempts logged `frames=0 camera
 could not be opened` — auto brightness held the webcam open
@@ -119,8 +134,8 @@ test login.
 ### Linux Mint / Ubuntu (.deb — recommended)
 
 ```bash
-curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.4/luma_1.0.4_all.deb
-sudo apt install ./luma_1.0.4_all.deb
+curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.5/luma_1.0.5_all.deb
+sudo apt install ./luma_1.0.5_all.deb
 luma --check   # diagnostics: camera, backlight, models
 luma
 ```
@@ -133,9 +148,9 @@ then log back in). Without it, Luma falls back to systemd-logind's
 ### AppImage (other Linux)
 
 ```bash
-curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.4/Luma-1.0.4-x86_64.AppImage
-chmod +x Luma-1.0.4-x86_64.AppImage
-./Luma-1.0.4-x86_64.AppImage
+curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.5/Luma-1.0.5-x86_64.AppImage
+chmod +x Luma-1.0.5-x86_64.AppImage
+./Luma-1.0.5-x86_64.AppImage
 ```
 
 The AppImage bundles Luma, OpenCV and the face models. GTK4 + Libadwaita +
@@ -164,8 +179,8 @@ Headless mode: `luma --daemon`. Diagnostics: `luma --check`.
 ```bash
 sh packaging/fetch-models.sh   # YuNet + SFace ONNX, SHA-pinned
 python3 -m pytest tests -q
-sh packaging/build-deb.sh 1.0.4
-sh packaging/build-appimage.sh 1.0.4
+sh packaging/build-deb.sh 1.0.5
+sh packaging/build-appimage.sh 1.0.5
 ```
 
 Python 3.10+, GTK4 + Libadwaita, OpenCV (V4L2). MIT licensed; face models

@@ -41,7 +41,12 @@ then:  sudo luma-pam-install disable
 from __future__ import annotations
 
 import argparse
+import glob
+import grp
+import os
+import pwd
 import shutil
+import stat
 import sys
 from pathlib import Path
 
@@ -140,6 +145,8 @@ def enable(pam_dir: Path = PAM_DIR, dry_run: bool = False) -> list[str]:
         if not dry_run:
             _backup_once(path)
             path.write_text("\n".join(new) + "\n")
+    if (pam_dir / "lightdm").exists():
+        actions.extend(lightdm_camera_diagnostic())
     if not actions:
         actions.append("No supported PAM services found "
                        "(cinnamon-screensaver / lightdm). Nothing changed.")
@@ -185,6 +192,64 @@ def misplaced(pam_dir: Path = PAM_DIR) -> bool:
     return False
 
 
+# -- LightDM camera-permission diagnostic (v1.0.5) -------------------------
+# At the greeter there is no logind session ACL on /dev/video*, and the
+# pam_exec helper runs seteuid as the greeter user (lightdm) before the
+# real user's session exists. If that user is not in the `video` group
+# (and the device is not world-accessible) face verify at *login* can
+# fail with a camera-permission error even though screensaver unlock
+# works. Luma only ever WARNS about this and prints the optional fix;
+# it never changes group membership silently.
+def lightdm_camera_diagnostic(user: str = "lightdm",
+                              video_group: str = "video",
+                              device_paths=None,
+                              getpwnam=pwd.getpwnam,
+                              getgrall=grp.getgrall) -> list[str]:
+    try:
+        entry = getpwnam(user)
+    except KeyError:
+        return [f"lightdm camera: user '{user}' not found; "
+                "login face unlock camera access not checked"]
+    groups = {g.gr_name for g in getgrall()
+              if user in g.gr_mem or g.gr_gid == entry.pw_gid}
+    if device_paths is None:
+        device_paths = sorted(glob.glob("/dev/video[0-9]*"))
+    if video_group in groups:
+        return [f"lightdm camera: '{user}' is in '{video_group}' group; "
+                "greeter should be able to open the webcam"]
+    world_rw = []
+    for dev in device_paths:
+        try:
+            mode = stat.S_IMODE(os.stat(dev).st_mode)
+        except OSError:
+            continue
+        if mode & 0o006 == 0o006:
+            world_rw.append(dev)
+    if world_rw:
+        return [f"lightdm camera: '{user}' is not in '{video_group}' "
+                f"group, but {', '.join(world_rw)} is world "
+                "read/write, so greeter camera access may still work"]
+    devices = ", ".join(device_paths) if device_paths else "no /dev/video* found"
+    return [
+        f"lightdm camera: WARNING '{user}' is not in '{video_group}' "
+        f"group ({devices}); face unlock at the LightDM login screen "
+        "may fail to open the webcam (screensaver unlock unaffected). "
+        f"Optional fix, only if you want login face unlock: "
+        f"sudo usermod -aG {video_group} {user}  then reboot. "
+        "Luma never changes group membership automatically."]
+
+
+def lightdm_camera_warning(**kwargs) -> str | None:
+    """One-line warning for the UI, or None when access looks fine."""
+    for line in lightdm_camera_diagnostic(**kwargs):
+        if "WARNING" in line:
+            return ("LightDM user is not in the 'video' group, so face "
+                    "unlock at login may not open the webcam. Optional: "
+                    "sudo usermod -aG video lightdm, then reboot "
+                    "(see: luma-pam-install status)")
+    return None
+
+
 def status(pam_dir: Path = PAM_DIR) -> list[str]:
     out = []
     for svc in SERVICES:
@@ -201,6 +266,8 @@ def status(pam_dir: Path = PAM_DIR) -> list[str]:
                 state = ("enabled but MISPLACED after password auth — "
                          "can never unlock; run: sudo luma-pam-install enable")
             out.append(f"{svc}: {state}")
+    if (pam_dir / "lightdm").exists():
+        out.extend(lightdm_camera_diagnostic())
     return out
 
 
