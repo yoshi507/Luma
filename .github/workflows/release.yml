@@ -5,12 +5,16 @@ on:
       version:
         description: Version (without v)
         required: true
-        default: "1.0.6"
+        default: "1.0.7"
 permissions:
   contents: write
 jobs:
-  release:
-    runs-on: ubuntu-24.04
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -38,20 +42,42 @@ jobs:
       - name: Face engine self-test (system OpenCV, noble = 4.6)
         run: |
           /usr/bin/python3 -c "from luma.face import FaceEngine; print('self_test', FaceEngine().self_test())"
-      - name: Build deb
-        run: sh packaging/build-deb.sh "${{ inputs.version }}"
-      - name: Build AppImage
-        run: sh packaging/build-appimage.sh "${{ inputs.version }}"
+      # The .deb is Architecture: all (pure Python) — build it once,
+      # on x86_64; the same file installs on arm64.
+      - name: 'Build deb (Architecture: all)'
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          sh packaging/build-deb.sh "${{ inputs.version }}"
+          test "$(dpkg-deb -f dist/*.deb Architecture)" = "all"
+      - name: Build AppImage (native arch)
+        run: |
+          sh packaging/build-appimage.sh "${{ inputs.version }}"
+          ls -lh dist/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-${{ matrix.os }}
+          path: |
+            dist/*.deb
+            dist/*.AppImage
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with: {pattern: packages-*, path: dist, merge-multiple: true}
       - name: Checksums
-        run: cd dist && sha256sum *.deb *.AppImage > SHA256SUMS && cat SHA256SUMS
+        run: cd dist && sha256sum *.deb *.AppImage > SHA256SUMS && cat SHA256SUMS && ls -lh
       - name: Publish release
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release create "v${{ inputs.version }}" dist/*.deb dist/*.AppImage dist/SHA256SUMS \
             --title "Luma v${{ inputs.version }}" \
             --notes "Webcam-powered auto brightness for Linux Mint, with optional face unlock (max 3 attempts, then password/PIN; off by default).
 
-          Install (Mint/Ubuntu): download the .deb and run sudo apt install ./luma_${{ inputs.version }}_all.deb
-          AppImage for other Linux (needs distro GTK4/Libadwaita/PyGObject)." \
+          Linux x86_64 + ARM64 (Raspberry Pi / arm64 Debian/Ubuntu): the .deb is Architecture: all (pure Python; dependencies incl. python3-opencv are arm64 packages in Debian/Ubuntu/Raspberry Pi OS) — download it and run sudo apt install ./luma_${{ inputs.version }}_all.deb
+          AppImages are per-architecture (x86_64 / aarch64) and need distro GTK4/Libadwaita/PyGObject.
+          Pi notes: auto-brightness needs a /sys/class/backlight device (official Pi touchscreen has one; most HDMI monitors expose none, and Luma does not do DDC/CI). A USB webcam (V4L2) works for camera/face unlock; Pi Camera Modules via libcamera may not appear as a plain V4L2 device OpenCV can open." \
             || gh release upload "v${{ inputs.version }}" dist/*.deb dist/*.AppImage dist/SHA256SUMS --clobber

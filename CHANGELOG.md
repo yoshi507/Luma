@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.0.7 — Linux ARM64 (Raspberry Pi) support
+
+- Verified the `.deb` is `Architecture: all` (pure Python; it
+  already was) and that its dependencies (`python3-gi`,
+  GTK4/Libadwaita, `python3-opencv`, `python3-numpy`) exist as
+  arm64 packages in Debian/Ubuntu/Raspberry Pi OS 64-bit. The same
+  deb installs on x86_64 and ARM64.
+- New `aarch64` AppImage alongside `x86_64` (bundled OpenCV/numpy
+  wheels are fetched for the build architecture).
+- CI and release builds now run on a native arm64 runner too:
+  unit tests, GUI smoke, and the system-OpenCV YuNet/SFace forward
+  passes + face-engine self-test all run on ARM64.
+- Documented Pi limits honestly: auto-brightness needs a
+  `/sys/class/backlight` device (official Pi touchscreen has one;
+  most HDMI monitors expose none and Luma does not do DDC/CI);
+  USB webcams (V4L2) work, Pi Camera Modules via libcamera may not
+  appear as a plain V4L2 device OpenCV can open.
+- No functional/behaviour changes; face unlock remains off by
+  default, max 3 attempts then password/PIN, PAM never
+  auto-enabled. Not yet hardware-tested on a physical Pi.
+
 ## v1.0.6 — lock-screen camera permission denied (video group)
 
 Root cause (Acer, 2026-12-14): Test recognition matched in-session

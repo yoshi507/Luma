@@ -5,7 +5,7 @@
 # and explains if they are missing. The .deb is the primary Mint package.
 set -eux
 cd "$(dirname "$0")/.."
-VERSION="${1:-1.0.6}"
+VERSION="${1:-1.0.7}"
 sh packaging/fetch-models.sh
 APPDIR="dist/Luma.AppDir"
 rm -rf "$APPDIR"
@@ -43,14 +43,21 @@ chmod +x "$APPDIR/AppRun"
 mkdir -p dist
 chmod -R a+rX "$APPDIR"
 chmod +x "$APPDIR/AppRun"
+# Native architecture (x86_64 or aarch64/ARM64). The bundled
+# OpenCV/numpy wheels above are also fetched for this architecture.
+APPIMAGE_ARCH="$(uname -m)"
+case "$APPIMAGE_ARCH" in
+  x86_64|aarch64) ;;
+  *) echo "unsupported architecture: $APPIMAGE_ARCH" >&2; exit 1 ;;
+esac
 if command -v appimagetool >/dev/null 2>&1; then
-  ARCH=x86_64 appimagetool "$APPDIR" "dist/Luma-${VERSION}-x86_64.AppImage"
+  ARCH="$APPIMAGE_ARCH" appimagetool "$APPDIR" "dist/Luma-${VERSION}-${APPIMAGE_ARCH}.AppImage"
 else
   curl -fL --retry 3 -o /tmp/appimagetool \
-    https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+    "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${APPIMAGE_ARCH}.AppImage"
   chmod +x /tmp/appimagetool
-  ARCH=x86_64 /tmp/appimagetool --appimage-extract-and-run \
-    "$APPDIR" "dist/Luma-${VERSION}-x86_64.AppImage"
+  ARCH="$APPIMAGE_ARCH" /tmp/appimagetool --appimage-extract-and-run \
+    "$APPDIR" "dist/Luma-${VERSION}-${APPIMAGE_ARCH}.AppImage"
 fi
-chmod +x "dist/Luma-${VERSION}-x86_64.AppImage"
+chmod +x "dist/Luma-${VERSION}-${APPIMAGE_ARCH}.AppImage"
 ls -lh dist/*.AppImage

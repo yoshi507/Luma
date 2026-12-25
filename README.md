@@ -163,8 +163,8 @@ test login.
 ### Linux Mint / Ubuntu (.deb — recommended)
 
 ```bash
-curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.6/luma_1.0.6_all.deb
-sudo apt install ./luma_1.0.6_all.deb
+curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.7/luma_1.0.7_all.deb
+sudo apt install ./luma_1.0.7_all.deb
 luma --check   # diagnostics: camera, backlight, models
 luma
 ```
@@ -178,9 +178,10 @@ fix). Without it, Luma falls back to systemd-logind's
 ### AppImage (other Linux)
 
 ```bash
-curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.6/Luma-1.0.6-x86_64.AppImage
-chmod +x Luma-1.0.6-x86_64.AppImage
-./Luma-1.0.6-x86_64.AppImage
+curl -LO https://github.com/yoshi507/Luma/releases/download/v1.0.7/Luma-1.0.7-x86_64.AppImage
+chmod +x Luma-1.0.7-x86_64.AppImage
+./Luma-1.0.7-x86_64.AppImage
+# ARM64 / Raspberry Pi: use Luma-1.0.7-aarch64.AppImage instead
 ```
 
 The AppImage bundles Luma, OpenCV and the face models. GTK4 + Libadwaita +
@@ -188,6 +189,30 @@ PyGObject come from your distro (`sudo apt install python3-gi
 gir1.2-gtk-4.0 gir1.2-adw-1` on Debian/Ubuntu) because they are tied to
 the system Python/GTK stack. Face-unlock PAM enabling requires the .deb
 (AppImage paths aren't stable enough for login config).
+
+### Raspberry Pi / ARM64
+
+Luma is pure Python, so the `.deb` is `Architecture: all` — the same
+file installs on x86_64 and ARM64, and its dependencies
+(`python3-gi`, GTK4/Libadwaita, `python3-opencv`, `python3-numpy`)
+are arm64 packages in Debian/Ubuntu/Raspberry Pi OS (64-bit). There
+is also an `aarch64` AppImage. Tests, the GUI smoke test and the
+OpenCV face-model forward passes run in CI on a native arm64
+runner. Two honest Pi limits:
+
+- **Backlight:** auto-brightness writes to a device under
+  `/sys/class/backlight` (detected dynamically — the official Pi
+  touchscreen exposes one). Most HDMI monitors expose **no**
+  backlight device, and Luma does not speak DDC/CI, so on a plain
+  HDMI setup it can measure light but cannot change the monitor's
+  brightness. `luma --check` tells you what it found.
+- **Camera:** a USB webcam (V4L2, `/dev/video*`) works as on a
+  laptop. A Pi Camera Module goes through libcamera and may not
+  appear as a plain V4L2 capture device OpenCV can open; face
+  unlock also still needs the `video`-group setup described above
+  and a LightDM/PAM stack like Mint's.
+
+Not yet hardware-tested on a physical Pi.
 
 ## How it works
 
@@ -209,8 +234,8 @@ Headless mode: `luma --daemon`. Diagnostics: `luma --check`.
 ```bash
 sh packaging/fetch-models.sh   # YuNet + SFace ONNX, SHA-pinned
 python3 -m pytest tests -q
-sh packaging/build-deb.sh 1.0.6
-sh packaging/build-appimage.sh 1.0.6
+sh packaging/build-deb.sh 1.0.7
+sh packaging/build-appimage.sh 1.0.7
 ```
 
 Python 3.10+, GTK4 + Libadwaita, OpenCV (V4L2). MIT licensed; face models
